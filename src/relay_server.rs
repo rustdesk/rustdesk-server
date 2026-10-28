@@ -458,6 +458,11 @@ async fn make_pair(
             tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
         )
         .await??;
+        let ip = addr.ip().to_canonical().to_string();
+        if BLOCKLIST.read().await.contains(&ip) {
+            log::info!("{} blocked", ip);
+            return Ok(());
+        }
         make_pair_(ws_stream, addr, key, limiter).await;
     } else {
         make_pair_(FramedStream::from(stream, addr), addr, key, limiter).await;
