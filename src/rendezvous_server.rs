@@ -1395,14 +1395,21 @@ impl RendezvousServer {
     }
 }
 
+fn relay_check_addr(host: &str) -> String {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        format!("[{host}]:{}", config::RELAY_PORT)
+    } else if !host.contains(':') {
+        format!("{host}:{}", config::RELAY_PORT)
+    } else {
+        host.to_owned()
+    }
+}
+
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     let mut futs = Vec::new();
     let rs = Arc::new(Mutex::new(Vec::new()));
     for x in rs0.iter() {
-        let mut host = x.to_owned();
-        if !host.contains(':') {
-            host = format!("{}:{}", host, config::RELAY_PORT);
-        }
+        let host = relay_check_addr(x);
         let rs = rs.clone();
         let x = x.clone();
         futs.push(tokio::spawn(async move {
@@ -1577,6 +1584,24 @@ mod tests {
             assert!(validate_relay_uuid(value).is_err(), "accepted {value:?}");
             assert!(validate_relay_response(value, "relay.example").is_err());
         }
+    }
+
+    #[test]
+    fn relay_check_addr_adds_default_port_including_bare_ipv6() {
+        assert_eq!(
+            relay_check_addr("relay.example.com"),
+            "relay.example.com:21117"
+        );
+        assert_eq!(
+            relay_check_addr("relay.example.com:21118"),
+            "relay.example.com:21118"
+        );
+        assert_eq!(relay_check_addr("192.0.2.1"), "192.0.2.1:21117");
+        assert_eq!(relay_check_addr("2001:db8::1"), "[2001:db8::1]:21117");
+        assert_eq!(
+            relay_check_addr("[2001:db8::1]:21118"),
+            "[2001:db8::1]:21118"
+        );
     }
 
     #[hbb_common::tokio::test]
