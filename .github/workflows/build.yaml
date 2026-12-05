@@ -213,6 +213,54 @@ jobs:
           draft: true
           files: ${{ matrix.job.name }}/rustdesk-server-${{ matrix.job.os }}-${{ matrix.job.name }}${{ matrix.job.suffix }}.zip
             
+  source:
+    name: Publish source archives with submodules
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Create source archives
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          stage="$RUNNER_TEMP/rustdesk-server-$version"
+          mkdir -p "$stage"
+          tar --exclude-vcs -cf - . | tar -xf - -C "$stage"
+          python3 - "$stage" "$RUNNER_TEMP/rustdesk-server-$version-source" <<'PY'
+          import pathlib
+          import shutil
+          import sys
+
+          stage = pathlib.Path(sys.argv[1])
+          output_base = pathlib.Path(sys.argv[2])
+          shutil.make_archive(
+              str(output_base), "gztar", root_dir=stage.parent, base_dir=stage.name
+          )
+          shutil.make_archive(
+              str(output_base), "zip", root_dir=stage.parent, base_dir=stage.name
+          )
+          PY
+          {
+            echo "SOURCE_ARCHIVES<<EOF"
+            echo "$RUNNER_TEMP/rustdesk-server-$version-source.tar.gz"
+            echo "$RUNNER_TEMP/rustdesk-server-$version-source.zip"
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload source archives to draft release
+        uses: softprops/action-gh-release@v1
+        with:
+          draft: true
+          files: ${{ env.SOURCE_ARCHIVES }}
+
   # docker build and push of single-arch images
   docker:
 
