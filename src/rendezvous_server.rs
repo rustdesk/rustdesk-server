@@ -16,7 +16,7 @@ use hbb_common::{
         register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
         *,
     },
-    tcp::FramedStream,
+    tcp::{Encrypt, FramedStream},
     timeout,
     tokio::{
         self,
@@ -31,7 +31,7 @@ use hbb_common::{
     AddrMangle, ResultType,
 };
 use ipnetwork::Ipv4Network;
-use sodiumoxide::crypto::sign;
+use sodiumoxide::crypto::{box_, secretbox, sign};
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -51,8 +51,57 @@ const REG_TIMEOUT: i64 = 30_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
-    TcpStream(TcpStreamSink),
+    /// A raw TCP connection, with the cipher of its sending direction once the client has
+    /// completed the key exchange.
+    TcpStream(TcpStreamSink, Option<Encrypt>),
     Ws(WsSink),
+}
+
+/// What the first frame of a raw TCP connection says about the key exchange the server offered.
+enum KxFirstFrame {
+    /// The client answered the exchange: both directions are encrypted with this key from the
+    /// next frame on.
+    Secured(secretbox::Key),
+    /// The client did not take part in the exchange (a client from before it, or one without an
+    /// account token): the frame is an ordinary message in the clear.
+    Legacy,
+    /// The client answered the exchange with something that cannot be opened.
+    Invalid(String),
+}
+
+/// The server's half of the rendezvous key exchange, scheme version 0: a fresh X25519 key pair
+/// whose public half is signed with the server's key, the one clients pin with `-k`. Clients
+/// that hold an account token wait for this before they speak (rustdesk `secure_tcp`); clients
+/// that do not skip it (`get_next_nonkeyexchange_msg`).
+fn kx_offer(sk: &sign::SecretKey) -> (RendezvousMessage, box_::SecretKey) {
+    let (our_pk, our_sk) = box_::gen_keypair();
+    let mut msg = RendezvousMessage::new();
+    msg.set_key_exchange(KeyExchange {
+        keys: vec![sign::sign(&our_pk.0, sk).into()],
+        ..Default::default()
+    });
+    (msg, our_sk)
+}
+
+/// Reads the first frame after `kx_offer`. The client's answer is
+/// `KeyExchange { keys: [its ephemeral public key, the session key sealed to ours] }`; anything
+/// else is a legacy client speaking in the clear.
+fn kx_first_frame(bytes: &[u8], our_sk: &box_::SecretKey) -> KxFirstFrame {
+    let Ok(msg) = RendezvousMessage::parse_from_bytes(bytes) else {
+        return KxFirstFrame::Legacy;
+    };
+    match msg.union {
+        Some(rendezvous_message::Union::KeyExchange(ex)) => {
+            if ex.keys.len() != 2 {
+                return KxFirstFrame::Invalid(format!("{} keys instead of 2", ex.keys.len()));
+            }
+            match Encrypt::decode(&ex.keys[1], &ex.keys[0], our_sk) {
+                Ok(key) => KxFirstFrame::Secured(key),
+                Err(err) => KxFirstFrame::Invalid(err.to_string()),
+            }
+        }
+        _ => KxFirstFrame::Legacy,
+    }
 }
 type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
@@ -181,6 +230,10 @@ impl RendezvousServer {
         key: &str,
         rmem: usize,
     ) -> ResultType<()> {
+        // Key exchange offers draw fresh key pairs from several runtime threads at once.
+        if sodiumoxide::init().is_err() {
+            bail!("Failed to initialize libsodium");
+        }
         let (key, sk) = Self::get_server_sk(key)?;
         let nat_port = port - 1;
         let ws_port = port + 2;
@@ -928,7 +981,11 @@ impl RendezvousServer {
         if let Some(sink) = sink.as_mut() {
             if let Ok(bytes) = msg.write_to_bytes() {
                 match sink {
-                    Sink::TcpStream(s) => {
+                    Sink::TcpStream(s, enc) => {
+                        let bytes = match enc.as_mut() {
+                            Some(enc) => enc.enc(&bytes),
+                            None => bytes,
+                        };
                         allow_err!(s.send(Bytes::from(bytes)).await);
                     }
                     Sink::Ws(ws) => {
@@ -1308,9 +1365,44 @@ impl RendezvousServer {
         } else {
             let mut framed = Framed::new(stream, BytesCodec::new());
             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
-            let (a, mut b) = framed.split();
-            sink = Some(Sink::TcpStream(a));
-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
+            let (mut a, mut b) = framed.split();
+            // Offer the key exchange first, as clients that carry an account token wait for it
+            // before sending anything. Only when hbbs holds a signing key (the key file, or a
+            // private key given with -k); with any other -k value there is nothing to sign the
+            // offer with, and none is sent.
+            let mut our_sk = match self.inner.sk.as_ref() {
+                Some(sk) => {
+                    let (offer, our_sk) = kx_offer(sk);
+                    timeout(30_000, a.send(Bytes::from(offer.write_to_bytes()?))).await??;
+                    Some(our_sk)
+                }
+                None => None,
+            };
+            sink = Some(Sink::TcpStream(a, None));
+            let mut dec: Option<Encrypt> = None;
+            while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
+                if let Some(dec) = dec.as_mut() {
+                    if let Err(err) = dec.dec(&mut bytes) {
+                        log::warn!("Drop tcp connection from {addr}: {err}");
+                        break;
+                    }
+                } else if let Some(our_sk) = our_sk.take() {
+                    // The ephemeral secret serves the first frame only and is dropped with it.
+                    match kx_first_frame(&bytes, &our_sk) {
+                        KxFirstFrame::Secured(key) => {
+                            if let Some(Sink::TcpStream(_, enc)) = sink.as_mut() {
+                                *enc = Some(Encrypt::new(key.clone()));
+                            }
+                            dec = Some(Encrypt::new(key));
+                            continue;
+                        }
+                        KxFirstFrame::Legacy => {}
+                        KxFirstFrame::Invalid(err) => {
+                            log::warn!("Drop tcp connection from {addr}: key exchange: {err}");
+                            break;
+                        }
+                    }
+                }
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                     break;
                 }
@@ -1576,6 +1668,360 @@ mod tests {
         ] {
             assert!(validate_relay_uuid(value).is_err(), "accepted {value:?}");
             assert!(validate_relay_response(value, "relay.example").is_err());
+        }
+    }
+
+    mod key_exchange {
+        use super::*;
+        use std::convert::TryInto;
+
+        const KX_TIMEOUT_MS: u64 = 3_000;
+
+        /// A server with an empty in-memory peer map. Every test shares one temporary database
+        /// file, since `PeerMap::new` reads its path from the environment.
+        async fn test_server(sk: Option<sign::SecretKey>) -> RendezvousServer {
+            static DB: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+            let db = DB.get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap().into_path();
+                let db = dir.join("db_v2.sqlite3");
+                std::env::set_var("DB_URL", &db);
+                db
+            });
+            assert_eq!(std::env::var_os("DB_URL").unwrap(), db.as_os_str());
+            let (tx, _rx) = mpsc::unbounded_channel();
+            RendezvousServer {
+                tcp_punch: Arc::new(Mutex::new(HashMap::new())),
+                pm: PeerMap::new().await.unwrap(),
+                tx,
+                relay_servers: Default::default(),
+                relay_servers0: Default::default(),
+                rendezvous_servers: Arc::new(Vec::new()),
+                inner: Arc::new(Inner {
+                    serial: 0,
+                    version: String::new(),
+                    software_url: String::new(),
+                    mask: None,
+                    local_ip: String::new(),
+                    sk,
+                }),
+            }
+        }
+
+        /// Serves raw TCP connections the way the rendezvous port does, all with the same server
+        /// state (and so the same `tcp_punch` map), and returns the address to dial.
+        async fn serve(rs: RendezvousServer, key: &str) -> SocketAddr {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let key = key.to_owned();
+            tokio::spawn(async move {
+                while let Ok((stream, peer)) = listener.accept().await {
+                    let mut rs = rs.clone();
+                    let key = key.clone();
+                    tokio::spawn(async move {
+                        let _ = rs.handle_listener_inner(stream, peer, &key, false).await;
+                    });
+                }
+            });
+            addr
+        }
+
+        /// A client connected to `addr`, and its own address as the server sees it.
+        async fn dial(addr: SocketAddr) -> (FramedStream, SocketAddr) {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let local = stream.local_addr().unwrap();
+            (FramedStream::from(stream, addr), local)
+        }
+
+        /// A client connected to a server of its own.
+        async fn connect(rs: RendezvousServer, key: &str) -> FramedStream {
+            dial(serve(rs, key).await).await.0
+        }
+
+        /// The server closed the connection: end of stream, not a timeout.
+        async fn assert_closed(conn: &mut FramedStream) {
+            match timeout(KX_TIMEOUT_MS, conn.next()).await {
+                Ok(None) => {}
+                Ok(Some(res)) => panic!("expected end of stream, got {:?}", res.map(|b| b.len())),
+                Err(_) => panic!("connection still open after {KX_TIMEOUT_MS} ms"),
+            }
+        }
+
+        fn server_keys() -> (sign::PublicKey, sign::SecretKey, String) {
+            let _ = sodiumoxide::init();
+            let (pk, sk) = sign::gen_keypair();
+            let key = base64::encode(pk.0);
+            (pk, sk, key)
+        }
+
+        async fn next_msg(conn: &mut FramedStream) -> Option<RendezvousMessage> {
+            let bytes = conn.next_timeout(KX_TIMEOUT_MS).await?.ok()?;
+            RendezvousMessage::parse_from_bytes(&bytes).ok()
+        }
+
+        /// What rustdesk 1.5.3 does in `secure_tcp` (`key_exchange`) with a server that offers
+        /// scheme version 0: verify the offer with the pinned server key, seal a fresh session
+        /// key to the offered public key, answer, then encrypt both directions.
+        async fn client_secure(conn: &mut FramedStream, server_pk: &sign::PublicKey) {
+            let offer = next_msg(conn).await.expect("no key exchange offered");
+            let Some(rendezvous_message::Union::KeyExchange(ex)) = offer.union else {
+                panic!("first message is not a key exchange: {offer:?}");
+            };
+            assert_eq!(ex.keys.len(), 1);
+            let their_pk = sign::verify(&ex.keys[0], server_pk).expect("bad signature");
+            let their_pk: [u8; 32] = their_pk.as_slice().try_into().unwrap();
+            // A clear bit 255 is the original scheme, which needs no signed parameters.
+            assert_eq!(their_pk[31] & 0x80, 0);
+            let (our_pk, our_sk) = box_::gen_keypair();
+            let session = secretbox::gen_key();
+            let sealed = box_::seal(
+                &session.0,
+                &box_::Nonce([0u8; box_::NONCEBYTES]),
+                &box_::PublicKey(their_pk),
+                &our_sk,
+            );
+            let mut answer = RendezvousMessage::new();
+            answer.set_key_exchange(KeyExchange {
+                keys: vec![our_pk.0.to_vec().into(), sealed.into()],
+                ..Default::default()
+            });
+            conn.send(&answer).await.unwrap();
+            conn.set_key(session);
+        }
+
+        fn test_nat_request() -> RendezvousMessage {
+            let mut msg = RendezvousMessage::new();
+            msg.set_test_nat_request(TestNatRequest::default());
+            msg
+        }
+
+        #[hbb_common::tokio::test]
+        async fn secured_client_round_trips_encrypted() {
+            let (pk, sk, key) = server_keys();
+            let mut conn = connect(test_server(Some(sk)).await, &key).await;
+            client_secure(&mut conn, &pk).await;
+            conn.send(&test_nat_request()).await.unwrap();
+            let reply = next_msg(&mut conn).await.expect("no encrypted reply");
+            assert!(matches!(
+                reply.union,
+                Some(rendezvous_message::Union::TestNatResponse(_))
+            ));
+        }
+
+        #[hbb_common::tokio::test]
+        async fn secured_client_requests_decrypt_in_sequence() {
+            let (pk, sk, key) = server_keys();
+            let mut conn = connect(test_server(Some(sk)).await, &key).await;
+            client_secure(&mut conn, &pk).await;
+            // Two requests back to back. The first parks the sink in `tcp_punch`; the second
+            // decrypts only if the receiving nonce counter advanced, and is answered through the
+            // parked sink.
+            let mut relay = RendezvousMessage::new();
+            relay.set_request_relay(RequestRelay {
+                id: "999999999".to_owned(),
+                uuid: "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12".to_owned(),
+                ..Default::default()
+            });
+            let mut punch = RendezvousMessage::new();
+            punch.set_punch_hole_request(PunchHoleRequest {
+                id: "999999999".to_owned(),
+                licence_key: key.clone(),
+                ..Default::default()
+            });
+            conn.send(&relay).await.unwrap();
+            conn.send(&punch).await.unwrap();
+            let reply = next_msg(&mut conn).await.expect("no encrypted reply");
+            assert!(matches!(
+                reply.union,
+                Some(rendezvous_message::Union::PunchHoleResponse(_))
+            ));
+        }
+
+        #[hbb_common::tokio::test]
+        async fn encrypted_sink_sends_in_sequence() {
+            // hbbs answers at most once per connection today, so the sending counter is
+            // checked on the sink itself: two messages, both opened in order by the client.
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (mut client, _) = dial(addr).await;
+            let (stream, _) = listener.accept().await.unwrap();
+            let (a, _b) = Framed::new(stream, BytesCodec::new()).split();
+            let session = secretbox::gen_key();
+            let mut sink = Some(Sink::TcpStream(a, Some(Encrypt::new(session.clone()))));
+            client.set_key(session);
+            let mut first = RendezvousMessage::new();
+            first.set_test_nat_response(TestNatResponse {
+                port: 1,
+                ..Default::default()
+            });
+            let mut second = RendezvousMessage::new();
+            second.set_test_nat_response(TestNatResponse {
+                port: 2,
+                ..Default::default()
+            });
+            RendezvousServer::send_to_sink(&mut sink, first).await;
+            RendezvousServer::send_to_sink(&mut sink, second).await;
+            for port in [1, 2] {
+                let msg = next_msg(&mut client).await.expect("message not decrypted");
+                let Some(rendezvous_message::Union::TestNatResponse(res)) = msg.union else {
+                    panic!("unexpected message: {msg:?}");
+                };
+                assert_eq!(res.port, port);
+            }
+        }
+
+        #[hbb_common::tokio::test]
+        async fn relay_response_from_another_connection_reaches_the_secured_client() {
+            const UUID: &str = "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12";
+            let (pk, sk, key) = server_keys();
+            let rs = test_server(Some(sk)).await;
+            let addr = serve(rs.clone(), &key).await;
+            // The controller: secured, asks for a relay, and leaves its sink in `tcp_punch`.
+            let (mut controller, controller_addr) = dial(addr).await;
+            client_secure(&mut controller, &pk).await;
+            let mut request = RendezvousMessage::new();
+            request.set_request_relay(RequestRelay {
+                id: "999999999".to_owned(),
+                uuid: UUID.to_owned(),
+                licence_key: key.clone(),
+                token: "account-token".to_owned(),
+                ..Default::default()
+            });
+            controller.send(&request).await.unwrap();
+            // The controlled side answers on a connection of its own, in the clear.
+            let (mut controlled, _) = dial(addr).await;
+            let mut response = RendezvousMessage::new();
+            response.set_relay_response(RelayResponse {
+                socket_addr: AddrMangle::encode(controller_addr).into(),
+                uuid: UUID.to_owned(),
+                ..Default::default()
+            });
+            // Give the server time to store the controller's sink before the answer arrives.
+            let deadline = Instant::now() + Duration::from_millis(KX_TIMEOUT_MS);
+            let stored = try_into_v4(controller_addr);
+            while !rs.tcp_punch.lock().await.contains_key(&stored) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            controlled.send(&response).await.unwrap();
+            let reply = next_msg(&mut controller)
+                .await
+                .expect("no encrypted relay response");
+            let Some(rendezvous_message::Union::RelayResponse(rr)) = reply.union else {
+                panic!("unexpected reply: {reply:?}");
+            };
+            assert_eq!(rr.uuid, UUID);
+        }
+
+        #[hbb_common::tokio::test]
+        async fn secured_punch_hole_request_is_answered_through_the_stored_sink() {
+            let (pk, sk, key) = server_keys();
+            let mut conn = connect(test_server(Some(sk)).await, &key).await;
+            client_secure(&mut conn, &pk).await;
+            let mut msg = RendezvousMessage::new();
+            msg.set_punch_hole_request(PunchHoleRequest {
+                id: "999999999".to_owned(),
+                licence_key: key.clone(),
+                token: "account-token".to_owned(),
+                ..Default::default()
+            });
+            conn.send(&msg).await.unwrap();
+            let reply = next_msg(&mut conn).await.expect("no encrypted reply");
+            let Some(rendezvous_message::Union::PunchHoleResponse(ph)) = reply.union else {
+                panic!("unexpected reply: {reply:?}");
+            };
+            assert_eq!(
+                ph.failure.enum_value(),
+                Ok(punch_hole_response::Failure::ID_NOT_EXIST)
+            );
+        }
+
+        #[hbb_common::tokio::test]
+        async fn legacy_client_skips_the_offer_and_talks_in_the_clear() {
+            let (_, sk, key) = server_keys();
+            let mut conn = connect(test_server(Some(sk)).await, &key).await;
+            // A client without a token sends at once and never reads the offer first.
+            conn.send(&test_nat_request()).await.unwrap();
+            let first = next_msg(&mut conn).await.unwrap();
+            assert!(matches!(
+                first.union,
+                Some(rendezvous_message::Union::KeyExchange(_))
+            ));
+            // `get_next_nonkeyexchange_msg` skips the offer; the reply follows in the clear.
+            let reply = next_msg(&mut conn).await.expect("no plain reply");
+            assert!(matches!(
+                reply.union,
+                Some(rendezvous_message::Union::TestNatResponse(_))
+            ));
+        }
+
+        #[hbb_common::tokio::test]
+        async fn server_without_key_offers_nothing() {
+            let mut conn = connect(test_server(None).await, "").await;
+            conn.send(&test_nat_request()).await.unwrap();
+            let reply = next_msg(&mut conn).await.unwrap();
+            assert!(matches!(
+                reply.union,
+                Some(rendezvous_message::Union::TestNatResponse(_))
+            ));
+        }
+
+        #[hbb_common::tokio::test]
+        async fn garbage_answer_closes_the_connection() {
+            let (_, sk, key) = server_keys();
+            let mut conn = connect(test_server(Some(sk)).await, &key).await;
+            let _offer = next_msg(&mut conn).await.unwrap();
+            let mut answer = RendezvousMessage::new();
+            answer.set_key_exchange(KeyExchange {
+                keys: vec![vec![7u8; 32].into(), vec![9u8; 48].into()],
+                ..Default::default()
+            });
+            conn.send(&answer).await.unwrap();
+            assert_closed(&mut conn).await;
+        }
+
+        #[hbb_common::tokio::test]
+        async fn plain_message_after_securing_closes_the_connection() {
+            let (pk, sk, key) = server_keys();
+            let mut conn = connect(test_server(Some(sk)).await, &key).await;
+            client_secure(&mut conn, &pk).await;
+            // Bypass the client cipher: the server must not accept clear text any more.
+            let plain = test_nat_request().write_to_bytes().unwrap();
+            conn.send_bytes(Bytes::from(plain)).await.unwrap();
+            assert_closed(&mut conn).await;
+        }
+
+        #[test]
+        fn offer_is_signed_by_the_server_key() {
+            let (pk, sk, _) = server_keys();
+            let (offer, our_sk) = kx_offer(&sk);
+            let Some(rendezvous_message::Union::KeyExchange(ex)) = offer.union else {
+                panic!("not a key exchange");
+            };
+            let signed = sign::verify(&ex.keys[0], &pk).unwrap();
+            assert_eq!(signed, our_sk.public_key().0.to_vec());
+            let (other_pk, _) = sign::gen_keypair();
+            assert!(sign::verify(&ex.keys[0], &other_pk).is_err());
+        }
+
+        #[test]
+        fn first_frame_classification() {
+            let (_, sk, _) = server_keys();
+            let (_, our_sk) = kx_offer(&sk);
+            let plain = test_nat_request().write_to_bytes().unwrap();
+            assert!(matches!(
+                kx_first_frame(&plain, &our_sk),
+                KxFirstFrame::Legacy
+            ));
+            assert!(matches!(kx_first_frame(&[], &our_sk), KxFirstFrame::Legacy));
+            let mut one_key = RendezvousMessage::new();
+            one_key.set_key_exchange(KeyExchange {
+                keys: vec![vec![1u8; 32].into()],
+                ..Default::default()
+            });
+            let one_key = one_key.write_to_bytes().unwrap();
+            assert!(matches!(
+                kx_first_frame(&one_key, &our_sk),
+                KxFirstFrame::Invalid(_)
+            ));
         }
     }
 
