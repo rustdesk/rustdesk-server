@@ -52,6 +52,9 @@ const WS_BUFFER_SIZE: usize = 64 << 10;
 // tungstenite's defaults, so lifting the bound restores the transport rather than widening it.
 const WS_DEFAULT_MAX_MESSAGE_SIZE: usize = 64 << 20;
 const WS_DEFAULT_MAX_FRAME_SIZE: usize = 16 << 20;
+// Self-pairing must not turn a framed leg into an unbounded allocation channel, so a
+// paired leg keeps the message bound its websocket counterpart would have anyway.
+const MAX_RELAY_SESSION_LEN: usize = WS_DEFAULT_MAX_MESSAGE_SIZE;
 const BLACKLIST_FILE: &str = "blacklist.txt";
 const BLOCKLIST_FILE: &str = "blocklist.txt";
 
@@ -506,9 +509,11 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             stream.set_raw();
                             log::info!("Both are raw");
                         } else {
-                            // A leg that stays framed now carries session data.
-                            peer.set_max_packet_length(usize::MAX);
-                            stream.set_max_packet_length(usize::MAX);
+                            // A leg that stays framed now carries session data; the
+                            // session bound is what a websocket leg accepts anyway,
+                            // so frame headers alone cannot drive allocation beyond it.
+                            peer.set_max_packet_length(MAX_RELAY_SESSION_LEN);
+                            stream.set_max_packet_length(MAX_RELAY_SESSION_LEN);
                         }
                         if let Err(err) = relay(addr, &mut stream, &mut peer, limiter, id.clone()).await
                         {
