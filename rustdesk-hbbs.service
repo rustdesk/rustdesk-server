@@ -1,0 +1,16 @@
+[Unit]
+Description=RustDesk hbbs server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=rustdesk
+Group=rustdesk
+WorkingDirectory=/var/lib/rustdesk
+ExecStart=/usr/local/bin/hbbs
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
