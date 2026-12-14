@@ -33,7 +33,7 @@ use hbb_common::{
 use ipnetwork::Ipv4Network;
 use sodiumoxide::crypto::sign;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::Arc,
@@ -146,6 +146,7 @@ struct Inner {
     software_url: String,
     mask: Option<Ipv4Network>,
     local_ip: String,
+    self_ips: HashSet<IpAddr>,
     sk: Option<sign::SecretKey>,
 }
 
@@ -219,10 +220,14 @@ impl RendezvousServer {
                 sk,
                 mask,
                 local_ip,
+                self_ips: local_ip_address::list_afinet_netifas()
+                    .map(|v| v.into_iter().map(|(_, ip)| ip).collect())
+                    .unwrap_or_default(),
             }),
         };
         log::info!("mask: {:?}", rs.inner.mask);
         log::info!("local-ip: {:?}", rs.inner.local_ip);
+        log::info!("self-ips: {:?}", rs.inner.self_ips);
         std::env::set_var("PORT_FOR_API", port.to_string());
         rs.parse_relay_servers(&get_arg("relay-servers"));
         let mut listener = create_tcp_listener(bind_addr, port).await?;
@@ -842,11 +847,11 @@ impl RendezvousServer {
             }
             let same_intranet: bool = !ws
                 && (peer_is_lan && is_lan || {
-                    match (peer_addr, addr) {
-                        (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
-                        (SocketAddr::V6(a), SocketAddr::V6(b)) => a.ip() == b.ip(),
-                        _ => false,
-                    }
+                    let ip = try_into_v4(peer_addr).ip();
+                    // Peers proxied through this host share its IP without sharing a LAN.
+                    ip == try_into_v4(addr).ip()
+                        && !ip.is_loopback()
+                        && !self.inner.self_ips.contains(&ip)
                 });
             let socket_addr = AddrMangle::encode(addr).into();
             if same_intranet {
