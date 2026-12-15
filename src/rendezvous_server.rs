@@ -840,14 +840,14 @@ impl RendezvousServer {
                 }
                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
             }
-            let same_intranet: bool = !ws
-                && (peer_is_lan && is_lan || {
-                    match (peer_addr, addr) {
-                        (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
-                        (SocketAddr::V6(a), SocketAddr::V6(b)) => a.ip() == b.ip(),
-                        _ => false,
-                    }
-                });
+            let same_intranet = should_fetch_local_addr(
+                ws,
+                ph.force_relay,
+                peer_is_lan,
+                is_lan,
+                peer_addr,
+                addr,
+            );
             let socket_addr = AddrMangle::encode(addr).into();
             if same_intranet {
                 log::debug!(
@@ -1501,6 +1501,23 @@ async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType
     Ok(s)
 }
 
+fn should_fetch_local_addr(
+    ws: bool,
+    force_relay: bool,
+    peer_is_lan: bool,
+    is_lan: bool,
+    peer_addr: SocketAddr,
+    addr: SocketAddr,
+) -> bool {
+    !ws && !force_relay
+        && (peer_is_lan && is_lan
+            || match (peer_addr, addr) {
+                (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
+                (SocketAddr::V6(a), SocketAddr::V6(b)) => a.ip() == b.ip(),
+                _ => false,
+            })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1584,6 +1601,34 @@ mod tests {
         let bind_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let socket = create_udp_listener(Some(bind_addr), 0, 0).await.unwrap();
         assert_eq!(socket.local_addr().unwrap().ip(), bind_addr);
+    }
+
+    #[test]
+    fn force_relay_skips_same_intranet_fetch_local_addr() {
+        let lan_a: SocketAddr = "192.168.1.10:21116".parse().unwrap();
+        let lan_b: SocketAddr = "192.168.1.20:21116".parse().unwrap();
+        let shared_wan_a: SocketAddr = "203.0.113.5:40001".parse().unwrap();
+        let shared_wan_b: SocketAddr = "203.0.113.5:40002".parse().unwrap();
+
+        assert!(should_fetch_local_addr(false, false, true, true, lan_a, lan_b));
+        assert!(should_fetch_local_addr(
+            false,
+            false,
+            false,
+            false,
+            shared_wan_a,
+            shared_wan_b
+        ));
+        assert!(!should_fetch_local_addr(false, true, true, true, lan_a, lan_b));
+        assert!(!should_fetch_local_addr(
+            false,
+            true,
+            false,
+            false,
+            shared_wan_a,
+            shared_wan_b
+        ));
+        assert!(!should_fetch_local_addr(true, false, true, true, lan_a, lan_b));
     }
 
     #[hbb_common::tokio::test]
