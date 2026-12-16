@@ -421,6 +421,12 @@ impl RendezvousServer {
         socket: &mut FramedSocket,
         key: &str,
     ) -> ResultType<()> {
+        if let Some(resp) = crate::stun::try_build_binding_response(bytes, addr) {
+            if let FramedSocket::Direct(f) = socket {
+                f.send((Bytes::from(resp), addr)).await?;
+            }
+            return Ok(());
+        }
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
