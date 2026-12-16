@@ -582,6 +582,11 @@ impl RendezvousServer {
     ) -> bool {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
+                Some(rendezvous_message::Union::OnlineRequest(or)) => {
+                    let msg_out = self.online_response(or.peers).await;
+                    Self::send_to_sink(sink, msg_out).await;
+                    return true;
+                }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     // there maybe several attempt, so sink can be none
                     if let Some(sink) = sink.take() {
@@ -892,6 +897,14 @@ impl RendezvousServer {
         stream: &mut FramedStream,
         peers: Vec<String>,
     ) -> ResultType<()> {
+        let msg_out = self.online_response(peers).await;
+        stream.send(&msg_out).await?;
+        Ok(())
+    }
+
+    /// Builds the online-state bitmap for `peers`. Native clients ask on the NAT test
+    /// port, the web client on the rendezvous WebSocket.
+    async fn online_response(&self, peers: Vec<String>) -> RendezvousMessage {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
         for (i, peer_id) in peers.iter().enumerate() {
             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
@@ -910,9 +923,7 @@ impl RendezvousServer {
             states: states.into(),
             ..Default::default()
         });
-        stream.send(&msg_out).await?;
-
-        Ok(())
+        msg_out
     }
 
     #[inline]
@@ -1606,5 +1617,61 @@ mod tests {
             assert_eq!(lock.front().unwrap().to_id, format!("peer{}", max % 31));
             assert_eq!(lock.back().unwrap().to_id, format!("peer{}", (max * 2 - 1) % 31));
         }
+    }
+
+    #[hbb_common::tokio::test]
+    async fn online_request_is_answered_over_websocket() {
+        let db = std::env::temp_dir().join(format!("hbbs-ws-online-{}.sqlite3", std::process::id()));
+        std::env::set_var("DB_URL", &db);
+        let pm = PeerMap::new().await.unwrap();
+        for id in ["online1", "online2"] {
+            pm.get_or(id).await.write().await.last_reg_time = Instant::now();
+        }
+        pm.get_or("expired").await;
+        let (tx, _rx) = mpsc::unbounded_channel::<Data>();
+        let rs = RendezvousServer {
+            tcp_punch: Default::default(),
+            pm,
+            tx,
+            relay_servers: Default::default(),
+            relay_servers0: Default::default(),
+            rendezvous_servers: Default::default(),
+            inner: Arc::new(Inner {
+                serial: 0,
+                version: Default::default(),
+                software_url: Default::default(),
+                mask: None,
+                local_ip: Default::default(),
+                sk: None,
+            }),
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, addr) = listener.accept().await.unwrap();
+        rs.handle_listener(stream, addr, "", true).await;
+
+        let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/ws/id", client)
+            .await
+            .unwrap();
+        let mut msg = RendezvousMessage::new();
+        msg.set_online_request(OnlineRequest {
+            id: "web".to_owned(),
+            peers: ["online1", "unknown", "online2", "expired"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        });
+        ws.send(tungstenite::Message::Binary(
+            msg.write_to_bytes().unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        let reply = timeout(5_000, ws.next()).await.unwrap();
+        std::fs::remove_file(&db).ok();
+        let Some(Ok(tungstenite::Message::Binary(bytes))) = reply else {
+            panic!("no online response: {reply:?}");
+        };
+        let reply = RendezvousMessage::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(reply.online_response().states.as_ref(), &[0b1010_0000u8]);
     }
 }
