@@ -35,9 +35,10 @@ You can find updated binaries on the [Releases](https://github.com/rustdesk/rust
 
 ## Configuration
 
-`hbbs` and `hbbr` can be configured with command-line flags, environment
-variables, or an `.env` / config file. Run `hbbs --help` or `hbbr --help` to see
-the available flags.
+`hbbs` and `hbbr` accept command-line flags, environment variables, and an
+INI file named `.env` in the working directory. To load a separate INI file
+with `hbbs`, use `hbbs --config <file>`. Run `hbbs --help` or `hbbr --help`
+to see the flags each executable accepts.
 
 The most common options:
 
