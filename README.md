@@ -37,8 +37,9 @@ You can find updated binaries on the [Releases](https://github.com/rustdesk/rust
 
 `hbbs` and `hbbr` accept command-line flags, environment variables, and an
 INI file named `.env` in the working directory. To load a separate INI file
-with `hbbs`, use `hbbs --config <file>`. Run `hbbs --help` or `hbbr --help`
-to see the flags each executable accepts.
+with `hbbs`, use `hbbs --config <file>`. In either file, put settings before
+the first section header. Entries under a header such as `[server]` are ignored.
+Run `hbbs --help` or `hbbr --help` to see the flags each executable accepts.
 
 The most common options:
 
