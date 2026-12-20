@@ -251,7 +251,7 @@ hbbr is not affected; hbbr is not changed.
 
 | Env var | CLI flag | Default | Off means |
 |---|---|---|---|
-| `SECURE_TCP` | `--secure-tcp` | `Y` | no `KeyExchange` is offered (original behavior). WebRTC then cannot work, because the clients require the exchange for it. |
+| `SECURE_TCP` | `--secure-tcp` | `Y` | no `KeyExchange` is offered. Both hbbs and the clients require the exchange for WebRTC signaling over TCP. |
 | `IPV6_PUNCH` | `--ipv6-punch` | `Y` | `socket_addr_v6` is dropped from every forwarded message |
 | `WEBRTC` | `--webrtc` | `Y` | offers and answers are dropped; `IceCandidate` closes the connection as before |
 | `UDP_PUNCH` | `--udp-punch` | `Y` | UDP `TestNatRequest` is not answered, `udp_port` is dropped, UDP `PunchHoleSent` is ignored |
@@ -272,7 +272,7 @@ A's TCP address (the `tcp_punch` key) and holds:
 * whether A's IPv6 address went to B;
 * for WebRTC, the session key taken from the offer, how often the offer was
   forwarded, and the number of candidates forwarded in each direction;
-* whether any response from B reached A;
+* whether a WebRTC route has a pending or queued response for A;
 * creation and expiry time.
 
 A route is created only by a `PunchHoleRequest` that passed every existing
@@ -283,8 +283,16 @@ While a WebRTC route is alive, A's TCP sink stays in `tcp_punch` after the
 first response, so that the ICE candidates can reach A. It still serves only
 one response: further replies for A's address (which anyone can forge) are
 dropped, so they cannot queue up behind a controller that stopped reading.
-Without a WebRTC route, the sink is consumed by the first response, as
-before.
+The client leaves its punch loop on the first response, even for a fallback
+without SDP. An explicitly rejected WebRTC answer therefore leaves the slot
+open for a valid reply. Only one write can reserve the slot. Cancellation
+before enqueue releases it, and cancellation during flush leaves the queued
+frame in order. Without a WebRTC route, the first response consumes the sink.
+
+The address remains reserved until disconnect. If a proxy presents a
+WebSocket with the same effective IP and port as an existing controller,
+hbbs closes the second connection without replacing the first sink or
+removing its route.
 
 ### Handlers
 
@@ -303,16 +311,21 @@ before.
 
 A reply carries a WebRTC answer or an IPv6 address back only if A's route
 granted it, the reply names the route's peer id, and it comes from B's
-registered host (IPv4: equal; IPv6: same /64), never over WebSocket. Anyone
-who knows A's address can send a reply, as with the original server; such a
-reply still reaches A as before, but without these fields.
+registered host (IPv4: equal, IPv6: same /64), never over WebSocket.
+hbbs accepts WebRTC offers, answers and candidates over TCP only after key
+exchange. The peer's UDP answer remains subject to the UDP route checks.
+On a live WebRTC route, hbbs drops replies carrying an unauthorized or
+oversized answer. Plain replies without SDP still support legacy fallback.
 
 WebSocket connections (21118) keep the original behavior: no key exchange, no
 new fields, no `IceCandidate` handling.
 
 `ALWAYS_USE_RELAY=Y`, and the LAN/WAN mismatch that forces relay, also drop
 `udp_port`, `socket_addr_v6` and the offer, because IPv6 and WebRTC would
-otherwise bypass the forced relay.
+otherwise bypass the forced relay. Enabling relay-only mode on the loopback
+console revokes all pending punch routes. Turning it off requires fresh
+requests. This cannot recall messages already accepted for delivery or
+disconnect peers that have already connected directly.
 
 ---
 
@@ -350,7 +363,8 @@ to an address taken from a packet, and `UDP_PUNCH=N` removes the reply.
     therefore exempt from the global budget (not from their own): the TCP
     handshake proves their address. A new unproven source only gets an entry
     in the limiter table while the global budget has tokens left, so spoofed
-    sources cannot fill the table either.
+    sources cannot fill the table either. A request rejected by the global
+    limit spends no local tokens, even for an existing source bucket.
   * Residual risk: a controller starts its UDP NAT test just before it opens
     its rendezvous connection and then waits about half a round trip
     (client.rs:891). During a flood that keeps the global budget empty, its
