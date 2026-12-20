@@ -62,6 +62,7 @@ enum Sink {
     Ws(WsSink),
 }
 type SharedSink = Arc<Mutex<Sink>>;
+type ControllerSinks = Arc<Mutex<HashMap<SocketAddr, Option<SharedSink>>>>;
 // write timeout for a stashed sink, so a stalled controller cannot hold it
 const SINK_SEND_TIMEOUT: u64 = 3_000;
 type Sender = mpsc::UnboundedSender<Data>;
@@ -173,7 +174,7 @@ struct IceCount {
 
 #[derive(Clone)]
 pub struct RendezvousServer {
-    tcp_punch: Arc<Mutex<HashMap<SocketAddr, SharedSink>>>,
+    tcp_punch: ControllerSinks,
     routes: Arc<PunchRoutes>,
     test_nat: Arc<RateLimiter>,
     ipv6_limits: Arc<punch::V6Limits>,
@@ -628,6 +629,21 @@ impl RendezvousServer {
         Ok(())
     }
 
+    // A proxy can give a WebSocket the same address as a native connection.
+    // Reserve the address until disconnect, even after its one-shot reply.
+    async fn stash_sink(&self, addr: SocketAddr, sink: &mut Option<Sink>) -> bool {
+        use std::collections::hash_map::Entry;
+        let mut sinks = self.tcp_punch.lock().await;
+        match (sinks.entry(try_into_v4(addr)), sink.as_ref()) {
+            (Entry::Vacant(slot), Some(_)) => {
+                slot.insert(sink.take().map(|s| Arc::new(Mutex::new(s))));
+                true
+            }
+            (Entry::Occupied(slot), None) => slot.get().is_some(),
+            _ => false,
+        }
+    }
+
     #[inline]
     async fn handle_tcp(
         &mut self,
@@ -641,12 +657,8 @@ impl RendezvousServer {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
-                    // there maybe several attempt, so sink can be none
-                    if let Some(sink) = sink.take() {
-                        self.tcp_punch
-                            .lock()
-                            .await
-                            .insert(try_into_v4(addr), Arc::new(Mutex::new(sink)));
+                    if !self.stash_sink(addr, sink).await {
+                        return false;
                     }
                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
                     return true;
@@ -659,12 +671,8 @@ impl RendezvousServer {
                         );
                         return false;
                     }
-                    // there maybe several attempt, so sink can be none
-                    if let Some(sink) = sink.take() {
-                        self.tcp_punch
-                            .lock()
-                            .await
-                            .insert(try_into_v4(addr), Arc::new(Mutex::new(sink)));
+                    if !self.stash_sink(addr, sink).await {
+                        return false;
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                         let mut msg_out = RendezvousMessage::new();
@@ -1149,15 +1157,15 @@ impl RendezvousServer {
     // anyone and must not queue up behind a controller that stopped reading.
     async fn take_tcp_sink(&self, addr: SocketAddr) -> Option<SharedSink> {
         let addr = try_into_v4(addr);
-        let already_replied = self.routes.replied(addr);
         let mut tcp_punch = self.tcp_punch.lock().await;
+        let slot = tcp_punch.get_mut(&addr)?;
         if self.routes.keeps_sink(addr) {
-            if already_replied {
+            if self.routes.replied(addr) {
                 return None;
             }
-            tcp_punch.get(&addr).cloned()
+            slot.clone()
         } else {
-            tcp_punch.remove(&addr)
+            slot.take()
         }
     }
 
@@ -1233,7 +1241,10 @@ impl RendezvousServer {
         if ws || id.is_empty() || version.is_empty() {
             return;
         }
-        if !self.tcp_punch.lock().await.contains_key(&try_into_v4(ctl)) {
+        if !matches!(
+            self.tcp_punch.lock().await.get(&try_into_v4(ctl)),
+            Some(Some(_))
+        ) {
             return;
         }
         if let Some(peer) = self.pm.get_in_memory(id).await {
@@ -1327,9 +1338,11 @@ impl RendezvousServer {
             }
         } else if valid {
             if let Some(ctl) = punch::decode_addr(&ice.socket_addr) {
+                let sinks = self.tcp_punch.lock().await;
                 match self.routes.ice_to_controller(ctl, &ice.session_key) {
                     Ice::Forward => {
-                        let sink = self.tcp_punch.lock().await.get(&try_into_v4(ctl)).cloned();
+                        let sink = sinks.get(&try_into_v4(ctl)).cloned().flatten();
+                        drop(sinks);
                         if sink.is_some() {
                             Self::send_to_shared_sink(sink, forward(ice)).await;
                             return true;
@@ -1787,8 +1800,9 @@ impl RendezvousServer {
             }
         }
         if sink.is_none() {
-            self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+            let mut sinks = self.tcp_punch.lock().await;
             self.routes.remove(addr);
+            sinks.remove(&try_into_v4(addr));
         }
         log::debug!("Tcp connection from {:?} closed", addr);
         Ok(())

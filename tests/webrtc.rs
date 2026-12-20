@@ -686,21 +686,25 @@ async fn live_relay_mode_revokes_pending_direct_paths() {
     req.webrtc_sdp_offer = offer();
     req.socket_addr_v6 = mangle("[2001:db8::1]:40001".parse().unwrap());
     req.udp_port = 40000;
-    ctl.send(&msg(|m| m.set_punch_hole_request(req.clone()))).await;
+    ctl.send(&msg(|m| m.set_punch_hole_request(req.clone())))
+        .await;
     let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
     assert_eq!(ph.udp_port, 40000);
     assert_eq!(ph.socket_addr_v6, req.socket_addr_v6);
     assert_eq!(ph.webrtc_sdp_offer, offer());
     let mut ice_conn = ice_connection(&hbbs).await;
     for command in ["aur Y", "aur N"] {
-        let mut console = tokio::net::TcpStream::connect(hbbs.nat_addr()).await.unwrap();
+        let mut console = tokio::net::TcpStream::connect(hbbs.nat_addr())
+            .await
+            .unwrap();
         console.write_all(command.as_bytes()).await.unwrap();
         hbb_common::timeout(3000, console.read_to_end(&mut Vec::new()))
             .await
             .unwrap()
             .unwrap();
         if command == "aur Y" {
-            ctl.send(&msg(|m| m.set_punch_hole_request(req.clone()))).await;
+            ctl.send(&msg(|m| m.set_punch_hole_request(req.clone())))
+                .await;
             let forced = peer.expect(3000, pick_punch_hole).await.unwrap();
             assert_eq!(forced.nat_type.enum_value(), Ok(NatType::SYMMETRIC));
             assert!(forced.webrtc_sdp_offer.is_empty());
@@ -728,4 +732,44 @@ async fn live_relay_mode_revokes_pending_direct_paths() {
     let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
     assert!(res.socket_addr_v6.is_empty());
     assert!(res.webrtc_sdp_answer.is_empty());
+}
+
+#[tokio::test]
+async fn overlapping_websocket_cannot_replace_the_controller() {
+    use hbb_common::{futures_util::SinkExt, protobuf::Message as _};
+    use tungstenite::client::IntoClientRequest;
+    let Session {
+        hbbs, mut ctl, ph, ..
+    } = start_session(&[]).await;
+    // The proxy has a different IP, but uses the native controller's port.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket
+        .bind(std::net::SocketAddr::new(PEER_IP, ctl.local_addr().port()))
+        .unwrap();
+    let stream = socket.connect(hbbs.ws_addr()).await.unwrap();
+    let mut request = format!("ws://{}", hbbs.ws_addr())
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("X-Real-IP", CONTROLLER_IP.to_string().parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .unwrap();
+    let req = msg(|m| m.set_punch_hole_request(punch_hole_request("nobody1", &hbbs.key)));
+    ws.send(tungstenite::Message::binary(req.write_to_bytes().unwrap()))
+        .await
+        .unwrap();
+    use hbb_common::futures_util::StreamExt;
+    let result = hbb_common::timeout(3000, ws.next()).await.unwrap();
+    assert!(matches!(
+        result,
+        None | Some(Err(_)) | Some(Ok(tungstenite::Message::Close(_)))
+    ));
+    let mut ice_conn = ice_connection(&hbbs).await;
+    send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, CANDIDATE).await;
+    assert_eq!(
+        ctl.expect(3000, pick_ice).await.unwrap().candidate,
+        CANDIDATE
+    );
 }
