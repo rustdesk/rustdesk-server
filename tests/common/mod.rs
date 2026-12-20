@@ -115,15 +115,16 @@ impl Hbbs {
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())
                 .stderr(log);
-            for k in [
-                "SECURE_TCP",
-                "IPV6_PUNCH",
-                "WEBRTC",
-                "UDP_PUNCH",
-                "ALWAYS_USE_RELAY",
-                "MAX_MESSAGE_KB",
-            ] {
-                cmd.env_remove(k);
+            // Match get_arg_opt, including mixed-case and dashed aliases.
+            for (key, _) in std::env::vars_os() {
+                let Some(name) = key.to_str() else { continue };
+                match name.to_uppercase().replace('-', "_").as_str() {
+                    "SECURE_TCP" | "IPV6_PUNCH" | "WEBRTC" | "UDP_PUNCH" | "UDP_TEST_NAT_LIMIT"
+                    | "ALWAYS_USE_RELAY" | "MAX_MESSAGE_KB" => {
+                        cmd.env_remove(key);
+                    }
+                    _ => {}
+                }
             }
             for (k, v) in envs {
                 cmd.env(k, v);
