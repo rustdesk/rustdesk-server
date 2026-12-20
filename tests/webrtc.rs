@@ -211,8 +211,10 @@ async fn answer_only_from_the_peer_host() {
             })
         }))
         .await;
+    assert_idle(&mut ctl.conn, 300).await;
+    let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
     let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
-    assert!(res.webrtc_sdp_answer.is_empty());
+    assert_eq!(res.webrtc_sdp_answer, answer());
 
     // the same in a RelayResponse
     let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::V1).await;
@@ -220,7 +222,7 @@ async fn answer_only_from_the_peer_host() {
     let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
     let mut stranger = Tcp::connect(&hbbs, stranger_ip, Kx::V1).await;
     let mut rr = RelayResponse {
-        socket_addr: ph.socket_addr,
+        socket_addr: ph.socket_addr.clone(),
         uuid: "uuid-1".to_owned(),
         relay_server: "relay.example:21117".to_owned(),
         version: "1.5.0".to_owned(),
@@ -229,9 +231,10 @@ async fn answer_only_from_the_peer_host() {
     };
     rr.set_id("peer01".to_owned());
     stranger.send(&msg(|m| m.set_relay_response(rr))).await;
-    let rr = ctl.expect(3000, pick_relay_response).await.unwrap();
-    assert!(rr.webrtc_sdp_answer.is_empty());
-    assert_eq!(rr.uuid, "uuid-1");
+    assert_idle(&mut ctl.conn, 300).await;
+    let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
+    let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
+    assert_eq!(res.webrtc_sdp_answer, answer());
 }
 
 #[tokio::test]
@@ -335,8 +338,10 @@ async fn oversized_sdp_and_ice_are_dropped() {
         peer,
     } = start_session(&[]).await;
     let _reply = answer_over_tcp(&hbbs, &ph, endpoint("answer", FP, 4000)).await;
+    assert_idle(&mut ctl.conn, 300).await;
+    let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
     let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
-    assert!(res.webrtc_sdp_answer.is_empty());
+    assert_eq!(res.webrtc_sdp_answer, answer());
     let mut ice_conn = ice_connection(&hbbs).await;
     send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, &"x".repeat(2049)).await;
     send_ice_from_peer(&mut ice_conn, &ph.socket_addr, &"k".repeat(257), CANDIDATE).await;
@@ -630,9 +635,11 @@ async fn a_kept_connection_serves_one_response() {
         rr.set_id("peer01".to_owned());
         msg(|m| m.set_relay_response(rr))
     };
+    let mut connections = Vec::new();
     for _ in 0..5 {
-        let mut forged = Tcp::connect(&hbbs, PEER_IP, Kx::None).await;
-        forged.send(&relay_response()).await;
+        let mut reply = Tcp::connect(&hbbs, PEER_IP, Kx::V1).await;
+        reply.send(&relay_response()).await;
+        connections.push(reply);
     }
     let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
     let mut responses = 0;
@@ -772,4 +779,35 @@ async fn overlapping_websocket_cannot_replace_the_controller() {
         ctl.expect(3000, pick_ice).await.unwrap().candidate,
         CANDIDATE
     );
+}
+
+#[tokio::test]
+async fn plaintext_tcp_cannot_signal_webrtc() {
+    let Session {
+        hbbs,
+        peer,
+        mut ctl,
+        ph,
+    } = start_session(&[]).await;
+    let mut plain = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::None).await;
+    offer_request(&hbbs, &mut plain, "peer01", offer()).await;
+    let plain_ph = peer.expect(3000, pick_punch_hole).await.unwrap();
+    assert!(plain_ph.webrtc_sdp_offer.is_empty());
+
+    let mut ice_conn = Tcp::connect(&hbbs, PEER_IP, Kx::None).await;
+    send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, CANDIDATE).await;
+    assert!(ice_conn.closed_within(3000).await);
+    let mut reply = Tcp::connect(&hbbs, PEER_IP, Kx::None).await;
+    reply.send(&msg(|m| {
+        m.set_punch_hole_sent(PunchHoleSent {
+            id: "peer01".to_owned(),
+            socket_addr: ph.socket_addr.clone(),
+            webrtc_sdp_answer: answer(),
+            ..Default::default()
+        })
+    })).await;
+    assert_idle(&mut ctl.conn, 300).await;
+    let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
+    let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
+    assert_eq!(res.webrtc_sdp_answer, answer());
 }

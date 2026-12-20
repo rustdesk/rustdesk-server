@@ -165,6 +165,13 @@ struct Inner {
     sk: Option<sign::SecretKey>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Transport {
+    WebSocket,
+    Plain,
+    Secure,
+}
+
 // IceCandidate frames a TCP connection carried
 #[derive(Default)]
 struct IceCount {
@@ -651,12 +658,17 @@ impl RendezvousServer {
         sink: &mut Option<Sink>,
         addr: SocketAddr,
         key: &str,
-        ws: bool,
+        transport: Transport,
         ice: &mut IceCount,
     ) -> bool {
+        let ws = transport == Transport::WebSocket;
+        let secure = transport == Transport::Secure;
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
-                Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
+                Some(rendezvous_message::Union::PunchHoleRequest(mut ph)) => {
+                    if !secure {
+                        ph.webrtc_sdp_offer.clear();
+                    }
                     if !self.stash_sink(addr, sink).await {
                         return false;
                     }
@@ -698,7 +710,12 @@ impl RendezvousServer {
                     } else {
                         self.reply_v6(&rr.socket_addr_v6, addr, &grant)
                     };
-                    if !self.answer_allowed(&rr.webrtc_sdp_answer, &grant) {
+                    if !rr.webrtc_sdp_answer.is_empty()
+                        && (!secure || !self.answer_allowed(&rr.webrtc_sdp_answer, &grant))
+                    {
+                        if self.routes.keeps_sink(addr_b) {
+                            return false;
+                        }
                         rr.webrtc_sdp_answer.clear();
                     }
                     self.note_peer_version(rr.id(), &rr.version, addr, addr_b, ws)
@@ -724,7 +741,7 @@ impl RendezvousServer {
                     let ctl = decode_or_unspecified(&phs.socket_addr);
                     self.note_peer_version(&phs.id, &phs.version, addr, ctl, ws)
                         .await;
-                    allow_err!(self.handle_hole_sent(phs, addr, None, ws).await);
+                    allow_err!(self.handle_hole_sent(phs, addr, None, transport).await);
                 }
                 Some(rendezvous_message::Union::LocalAddr(la)) => {
                     let ctl = decode_or_unspecified(&la.socket_addr);
@@ -748,7 +765,7 @@ impl RendezvousServer {
                     Self::send_to_sink(sink, msg_out).await;
                 }
                 Some(rendezvous_message::Union::IceCandidate(ice_candidate))
-                    if !ws && WEBRTC.load(Ordering::SeqCst) =>
+                    if secure && WEBRTC.load(Ordering::SeqCst) =>
                 {
                     return self.handle_ice_candidate(ice_candidate, addr, ice).await;
                 }
@@ -817,8 +834,10 @@ impl RendezvousServer {
         phs: PunchHoleSent,
         addr: SocketAddr,
         socket: Option<&'a mut FramedSocket>,
-        ws: bool,
+        transport: Transport,
     ) -> ResultType<()> {
+        let ws = transport == Transport::WebSocket;
+        let secure = transport == Transport::Secure;
         // punch hole sent from B, tell A that B is ready to be connected
         let addr_a = decode_or_unspecified(&phs.socket_addr);
         log::debug!(
@@ -829,9 +848,13 @@ impl RendezvousServer {
         );
         let mut msg_out = RendezvousMessage::new();
         let grant = self.reply_grant(addr_a, &phs.id, addr, ws);
-        let webrtc_sdp_answer = if self.answer_allowed(&phs.webrtc_sdp_answer, &grant) {
+        let webrtc_sdp_answer = if secure && self.answer_allowed(&phs.webrtc_sdp_answer, &grant) {
             phs.webrtc_sdp_answer
         } else {
+            // A rejected answer must not consume the controller's only reply.
+            if !phs.webrtc_sdp_answer.is_empty() && self.routes.keeps_sink(addr_a) {
+                return Ok(());
+            }
             Default::default()
         };
         let mut p = PunchHoleResponse {
@@ -866,6 +889,9 @@ impl RendezvousServer {
         let Some(addr_a) = punch::decode_addr(&phs.socket_addr) else {
             return;
         };
+        if phs.webrtc_sdp_answer.len() > punch::MAX_SDP_LEN && self.routes.keeps_sink(addr_a) {
+            return;
+        }
         if !self.routes.claim_udp(addr_a, &phs.id, addr) {
             log::debug!("Ignored UDP punch hole sent from {:?}", addr);
             return;
@@ -1714,7 +1740,7 @@ impl RendezvousServer {
             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
                 if let tungstenite::Message::Binary(bytes) = msg {
                     if !self
-                        .handle_tcp(&bytes, &mut sink, addr, key, ws, &mut ice)
+                        .handle_tcp(&bytes, &mut sink, addr, key, Transport::WebSocket, &mut ice)
                         .await
                     {
                         break;
@@ -1791,8 +1817,13 @@ impl RendezvousServer {
                         }
                     }
                 }
+                let transport = if dec.is_some() {
+                    Transport::Secure
+                } else {
+                    Transport::Plain
+                };
                 if !self
-                    .handle_tcp(&bytes, &mut sink, addr, key, ws, &mut ice)
+                    .handle_tcp(&bytes, &mut sink, addr, key, transport, &mut ice)
                     .await
                 {
                     break;

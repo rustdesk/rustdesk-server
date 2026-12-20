@@ -168,8 +168,13 @@ async fn old_style_transcript(
         .await;
     o.note("unknown id", ctl.recv(3000).await.and_then(|m| m.union));
 
-    // TCP punch, the controlled side answers on a new plaintext connection
-    let mut ctl = Tcp::connect(hbbs, CONTROLLER_IP, Kx::None).await;
+    // Exercise WEBRTC=N independently on a connection eligible to send an offer.
+    let kx = if offers && !req("peer01").webrtc_sdp_offer.is_empty() {
+        Kx::V1
+    } else {
+        Kx::None
+    };
+    let mut ctl = Tcp::connect(hbbs, CONTROLLER_IP, kx).await;
     o.roles.push((ctl.local_addr(), "controller"));
     ctl.send(&msg(|m| m.set_punch_hole_request(req("peer01"))))
         .await;
@@ -379,11 +384,15 @@ async fn new_fields_with_switches_off_match_the_original() {
     }
     let baseline = baseline_bin();
     compare(&baseline, &ALL_OFF, "1.4.9", udp_and_v6).await;
-    // Without force_relay, all three fields would be forwarded by default.
+    // Without force_relay the UDP and IPv6 switches control forwarding.
     compare(&baseline, &ALL_OFF, "1.5.0", new_fields).await;
     compare(&baseline, &ALL_OFF, "1.5.0", |r| {
         new_fields(r);
         r.force_relay = true;
+    })
+    .await;
+    compare(&baseline, &[("WEBRTC", "N")], "1.5.0", |r| {
+        r.webrtc_sdp_offer = offer();
     })
     .await;
 }
