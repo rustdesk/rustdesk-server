@@ -293,7 +293,7 @@ before.
 | (accept) | TCP 21116 | send `KeyExchange` v1 if the client stays silent for 500 ms or more (`SECURE_TCP`) |
 | `KeyExchange` | TCP, first frame | complete the exchange (v0 or v1); afterwards decrypt/encrypt every frame |
 | `TestNatRequest` | UDP | `TestNatResponse { port }` without `ConfigUpdate`, rate-limited (`UDP_PUNCH`) |
-| `PunchHoleRequest` | TCP | forward `udp_port`, `socket_addr_v6`, `webrtc_sdp_offer` (+`force_relay` with an offer) in `PunchHole`; v6 also in `FetchLocalAddr`; open a punch route. No `udp_port` or v6 when the controller set `force_relay`; `udp_port` and v6 only from 1.5.0 controllers |
+| `PunchHoleRequest` | TCP | forward `udp_port`, `socket_addr_v6`, `webrtc_sdp_offer` (+`force_relay` with an offer) in `PunchHole`; v6 also in `FetchLocalAddr`; open a punch route. No `udp_port` or v6 when the controller set `force_relay`; `udp_port` and v6 only from controllers running 1.5.0 or newer |
 | `PunchHoleSent` | TCP | forward `socket_addr_v6` and `webrtc_sdp_answer` if A's route got them (see below) |
 | `PunchHoleSent` | UDP | if it matches an open UDP route and comes from B's registered host: `PunchHoleResponse { socket_addr = observed UDP source, is_udp: true }` to A over TCP; otherwise ignored |
 | `LocalAddr` | TCP | forward `socket_addr_v6` if A's route got it |
@@ -461,7 +461,7 @@ be abused to make a peer send packets to a third host:
 
 | Client | Effect |
 |---|---|
-| 1.5.0 | all four features work when the controller enables them |
+| 1.5.0 through 1.5.5 | all four features work when the controller enables them |
 | 1.4.1 – 1.4.9 | as controller: no WebRTC, and its `udp_port` and `socket_addr_v6` are not forwarded (see 1.4 and 1.5), so it connects exactly as with the original server; the exchange runs as v0. As controlled side: once it has replied with its version (a `PunchHoleSent`, `LocalAddr` or `RelayResponse` to a waiting controller, sent from its registered host over plain TCP or a claimed UDP route; never over WebSocket, whose address can come from a header), hbbs remembers it in memory and sends it no `udp_port` and no IPv6 address, so it does its TCP punch as with the original server. Only before its first reply after a server start can it get them, or always if its replies leave from another IP than its registration (multi-WAN, NAT pool without paired addresses); it then punches UDP with probes 1.5.0 does not answer (`RDP?`/`RDP!` came with 1.5.0), that round ends on the relay after ~3 s, and the controller's parallel TCP round usually wins first. WebRTC offers are ignored by it; the controller falls back. |
 | 1.4.0 | knows none of the new fields; they are not sent to it in a way it can misread. The exchange runs as v0 when it is signed in. |
 | older | not tested; the unsolicited `KeyExchange` is skipped by every client that reads responses with `get_next_nonkeyexchange_msg` |
