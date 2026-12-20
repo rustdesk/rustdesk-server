@@ -297,11 +297,12 @@ async fn old_style_transcript(
         res.cu.is_some()
     ));
 
-    // a client that stays silent gets a KeyExchange first, which every client
-    // skips (get_next_nonkeyexchange_msg) before it sends its request
+    // Observe the first frame directly: Tcp::recv would skip an unexpected offer.
+    // Allow the maximum 3 s offer delay plus scheduling margin.
     let mut slow = Tcp::connect(hbbs, CONTROLLER_IP, Kx::None).await;
+    let first = hbb_common::timeout(3500, slow.conn.next()).await;
     if offers {
-        let first = slow.conn.next_timeout(3000).await;
+        let first = first.expect("timed out waiting for KeyExchange");
         let first = first.and_then(|b| b.ok()).and_then(|b| parse(&b));
         assert!(
             matches!(
@@ -311,12 +312,17 @@ async fn old_style_transcript(
             "no KeyExchange offered to a silent client"
         );
     } else {
-        // the same pause, past the modern server's offer delay (500 ms)
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        assert!(first.is_err(), "expected an open, silent connection");
     }
     slow.send(&msg(|m| m.set_punch_hole_request(req("nobody1"))))
         .await;
-    o.note("slow client", slow.recv(3000).await.and_then(|m| m.union));
+    let response = slow.conn.next_timeout(3000).await.unwrap().unwrap();
+    let response = parse(&response).unwrap().union;
+    assert!(matches!(
+        response,
+        Some(rendezvous_message::Union::PunchHoleResponse(_))
+    ));
+    o.note("slow client", response);
     o.lines
 }
 
