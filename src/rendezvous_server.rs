@@ -24,7 +24,7 @@ use hbb_common::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        sync::{mpsc, Mutex, OwnedMutexGuard},
+        sync::{mpsc, Mutex},
         time::{interval, Duration},
     },
     tokio_util::codec::Framed,
@@ -62,7 +62,26 @@ enum Sink {
     Ws(WsSink),
 }
 type SharedSink = Arc<Mutex<Sink>>;
-type PendingWrite = (SharedSink, Option<OwnedMutexGuard<bool>>);
+type RoutedReply = (Arc<PunchRoutes>, punch::Reservation);
+
+struct PendingWrite {
+    sink: SharedSink,
+    route: Option<RoutedReply>,
+}
+
+impl PendingWrite {
+    fn grant(&self) -> punch::Grant {
+        self.route
+            .as_ref()
+            .map(|(_, r)| r.grant)
+            .unwrap_or_default()
+    }
+
+    fn has_webrtc(&self) -> bool {
+        self.route.as_ref().is_some_and(|(_, r)| r.has_webrtc)
+    }
+}
+
 struct Controller {
     sink: Option<SharedSink>,
     // Set only when an actual request is forwarded, including legacy punches.
@@ -581,9 +600,9 @@ impl RendezvousServer {
                     // The supported client path sends PunchHoleRequest over TCP/WS.
                 }
                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
-                    // never answered over UDP, see handle_udp_hole_sent
+                    // never answered over UDP, see handle_hole_sent
                     if UDP_PUNCH.load(Ordering::SeqCst) {
-                        self.handle_udp_hole_sent(phs, addr).await;
+                        self.handle_hole_sent(phs, addr, None).await;
                     }
                 }
                 Some(rendezvous_message::Union::TestNatRequest(_)) => {
@@ -728,7 +747,13 @@ impl RendezvousServer {
                     }
                     let addr_b = decode_or_unspecified(&rr.socket_addr);
                     rr.socket_addr = Default::default();
-                    let grant = self.reply_grant(addr_b, rr.id(), addr, ws);
+                    let Some(write) = self
+                        .reserve_reply(addr_b, rr.id(), (!ws).then_some(addr.ip()), false)
+                        .await
+                    else {
+                        return false;
+                    };
+                    let grant = write.grant();
                     rr.socket_addr_v6 = if self.relay_forced(addr, addr_b) {
                         Default::default()
                     } else {
@@ -737,13 +762,12 @@ impl RendezvousServer {
                     if !rr.webrtc_sdp_answer.is_empty()
                         && (!secure || !self.answer_allowed(&rr.webrtc_sdp_answer, &grant))
                     {
-                        if self.routes.keeps_sink(addr_b) {
+                        if write.has_webrtc() {
                             return false;
                         }
                         rr.webrtc_sdp_answer.clear();
                     }
-                    self.note_peer_version(rr.id(), &rr.version, addr, addr_b, ws)
-                        .await;
+                    self.note_peer_version(rr.id(), &rr.version, addr, ws).await;
                     let id = rr.id();
                     if !id.is_empty() {
                         let pk = self.get_pk(&rr.version, id.to_owned()).await;
@@ -759,19 +783,13 @@ impl RendezvousServer {
                         }
                     }
                     msg_out.set_relay_response(rr);
-                    allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
+                    Self::send_to_shared_sink(write, msg_out).await;
                 }
                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
-                    let ctl = decode_or_unspecified(&phs.socket_addr);
-                    self.note_peer_version(&phs.id, &phs.version, addr, ctl, ws)
-                        .await;
-                    allow_err!(self.handle_hole_sent(phs, addr, None, transport).await);
+                    self.handle_hole_sent(phs, addr, Some(transport)).await;
                 }
                 Some(rendezvous_message::Union::LocalAddr(la)) => {
-                    let ctl = decode_or_unspecified(&la.socket_addr);
-                    self.note_peer_version(&la.id, &la.version, addr, ctl, ws)
-                        .await;
-                    allow_err!(self.handle_local_addr(la, addr, None, ws).await);
+                    self.handle_local_addr(la, addr, ws).await;
                 }
                 Some(rendezvous_message::Union::TestNatRequest(tar)) => {
                     let mut msg_out = RendezvousMessage::new();
@@ -852,137 +870,84 @@ impl RendezvousServer {
         socket.send(&msg_out, socket_addr).await
     }
 
-    #[inline]
-    async fn handle_hole_sent<'a>(
+    // A UDP PunchHoleSent reports the observed source of the peer's punch.
+    // The response goes only to the original controller over TCP. An invalid
+    // or expired UDP claim never falls back to a legacy response.
+    async fn handle_hole_sent(
         &mut self,
         phs: PunchHoleSent,
         addr: SocketAddr,
-        socket: Option<&'a mut FramedSocket>,
-        transport: Transport,
-    ) -> ResultType<()> {
-        let ws = transport == Transport::WebSocket;
-        let secure = transport == Transport::Secure;
-        // punch hole sent from B, tell A that B is ready to be connected
-        let addr_a = decode_or_unspecified(&phs.socket_addr);
-        log::debug!(
-            "{} punch hole response to {:?} from {:?}",
-            if socket.is_none() { "TCP" } else { "UDP" },
-            &addr_a,
-            &addr
-        );
-        let mut msg_out = RendezvousMessage::new();
-        let grant = self.reply_grant(addr_a, &phs.id, addr, ws);
-        let webrtc_sdp_answer = if secure && self.answer_allowed(&phs.webrtc_sdp_answer, &grant) {
+        transport: Option<Transport>,
+    ) {
+        let Some(ctl) = punch::decode_addr(&phs.socket_addr) else {
+            return;
+        };
+        let udp = transport.is_none();
+        let ws = transport == Some(Transport::WebSocket);
+        let Some(write) = self
+            .reserve_reply(ctl, &phs.id, (!ws).then_some(addr.ip()), udp)
+            .await
+        else {
+            return;
+        };
+        let grant = write.grant();
+        let webrtc_sdp_answer = if (udp || transport == Some(Transport::Secure))
+            && self.answer_allowed(&phs.webrtc_sdp_answer, &grant)
+        {
             phs.webrtc_sdp_answer
         } else {
-            // A rejected answer must not consume the controller's only reply.
-            if !phs.webrtc_sdp_answer.is_empty() && self.routes.keeps_sink(addr_a) {
-                return Ok(());
+            if !phs.webrtc_sdp_answer.is_empty() && write.has_webrtc() {
+                return;
             }
             Default::default()
         };
-        let mut p = PunchHoleResponse {
-            socket_addr: AddrMangle::encode(addr).into(),
-            socket_addr_v6: self.reply_v6(&phs.socket_addr_v6, addr, &grant),
-            pk: self.get_pk(&phs.version, phs.id).await,
-            relay_server: phs.relay_server.clone(),
-            webrtc_sdp_answer,
-            ..Default::default()
-        };
-        if let Ok(t) = phs.nat_type.enum_value() {
-            p.set_nat_type(t);
-        }
-        msg_out.set_punch_hole_response(p);
-        if let Some(socket) = socket {
-            socket.send(&msg_out, addr_a).await?;
-        } else {
-            self.send_to_tcp(msg_out, addr_a).await;
-        }
-        Ok(())
-    }
-
-    // The controlled side's UDP PunchHoleSent (punch_udp_hole): sent from the socket
-    // it punches with, so its source is the public address the controller must
-    // punch. Accepted once, for an open UDP route of the controller named in
-    // socket_addr and from the controlled peer's host, and answered only on the
-    // controller's TCP connection. Nothing is ever sent back over UDP. From any
-    // other host (forged, or a NAT pool or multi-WAN router) it counts as lost:
-    // the controller's parallel TCP round or its retries go on as after a lost
-    // datagram, and nobody can use up the route the peer's reply needs.
-    async fn handle_udp_hole_sent(&mut self, phs: PunchHoleSent, addr: SocketAddr) {
-        let Some(addr_a) = punch::decode_addr(&phs.socket_addr) else {
-            return;
-        };
-        if phs.webrtc_sdp_answer.len() > punch::MAX_SDP_LEN && self.routes.keeps_sink(addr_a) {
-            return;
-        }
-        if !self.routes.claim_udp(addr_a, &phs.id, addr) {
-            log::debug!("Ignored UDP punch hole sent from {:?}", addr);
-            return;
-        }
-        self.note_peer_version(&phs.id, &phs.version, addr, addr_a, false)
+        self.note_peer_version(&phs.id, &phs.version, addr, ws)
             .await;
         log::debug!(
-            "UDP punch hole response to {:?} from {:?}, is_udp: true",
-            &addr_a,
-            &addr
+            "{} punch hole response to {:?} from {:?}, is_udp: {}",
+            if udp { "UDP" } else { "TCP" },
+            ctl,
+            addr,
+            udp
         );
-        let mut msg_out = RendezvousMessage::new();
-        let grant = self.reply_grant(addr_a, &phs.id, addr, false);
-        let webrtc_sdp_answer = if self.answer_allowed(&phs.webrtc_sdp_answer, &grant) {
-            phs.webrtc_sdp_answer
-        } else {
-            Default::default()
-        };
         let mut p = PunchHoleResponse {
             socket_addr: AddrMangle::encode(addr).into(),
             socket_addr_v6: self.reply_v6(&phs.socket_addr_v6, addr, &grant),
             pk: self.get_pk(&phs.version, phs.id).await,
             relay_server: phs.relay_server,
-            is_udp: true,
+            is_udp: udp,
             webrtc_sdp_answer,
             ..Default::default()
         };
         if let Ok(t) = phs.nat_type.enum_value() {
             p.set_nat_type(t);
         }
+        let mut msg_out = RendezvousMessage::new();
         msg_out.set_punch_hole_response(p);
-        self.send_to_tcp(msg_out, addr_a).await;
+        tokio::spawn(Self::send_to_shared_sink(write, msg_out));
     }
 
-    #[inline]
-    async fn handle_local_addr<'a>(
-        &mut self,
-        la: LocalAddr,
-        addr: SocketAddr,
-        socket: Option<&'a mut FramedSocket>,
-        ws: bool,
-    ) -> ResultType<()> {
-        // relay local addrs of B to A
-        let addr_a = decode_or_unspecified(&la.socket_addr);
-        log::debug!(
-            "{} local addrs response to {:?} from {:?}",
-            if socket.is_none() { "TCP" } else { "UDP" },
-            &addr_a,
-            &addr
-        );
-        let mut msg_out = RendezvousMessage::new();
-        let grant = self.reply_grant(addr_a, &la.id, addr, ws);
+    async fn handle_local_addr(&mut self, la: LocalAddr, addr: SocketAddr, ws: bool) {
+        let ctl = decode_or_unspecified(&la.socket_addr);
+        let Some(write) = self
+            .reserve_reply(ctl, &la.id, (!ws).then_some(addr.ip()), false)
+            .await
+        else {
+            return;
+        };
+        self.note_peer_version(&la.id, &la.version, addr, ws).await;
+        log::debug!("TCP local addrs response to {:?} from {:?}", ctl, addr);
         let mut p = PunchHoleResponse {
-            socket_addr: la.local_addr.clone(),
-            socket_addr_v6: self.reply_v6(&la.socket_addr_v6, addr, &grant),
+            socket_addr: la.local_addr,
+            socket_addr_v6: self.reply_v6(&la.socket_addr_v6, addr, &write.grant()),
             pk: self.get_pk(&la.version, la.id).await,
             relay_server: la.relay_server,
             ..Default::default()
         };
         p.set_is_local(true);
+        let mut msg_out = RendezvousMessage::new();
         msg_out.set_punch_hole_response(p);
-        if let Some(socket) = socket {
-            socket.send(&msg_out, addr_a).await?;
-        } else {
-            self.send_to_tcp(msg_out, addr_a).await;
-        }
-        Ok(())
+        tokio::spawn(Self::send_to_shared_sink(write, msg_out));
     }
 
     #[inline]
@@ -1197,59 +1162,42 @@ impl RendezvousServer {
         Ok(())
     }
 
-    #[inline]
-    async fn send_to_tcp(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
-        let sink = self.take_tcp_sink(addr, &msg).await;
-        tokio::spawn(async move {
-            Self::send_to_shared_sink(sink, msg).await;
-        });
-    }
-
-    // A stashed sink serves one response. A WebRTC route keeps it for the ICE
-    // candidates afterwards, but no further response: replies can be forged by
-    // anyone and must not queue up behind a controller that stopped reading.
-    async fn take_tcp_sink(
+    // Pin the original sink and route before any peer lookup or signing.
+    // Disconnect takes the same lock before removing the route and sink.
+    async fn reserve_reply(
         &self,
         addr: SocketAddr,
-        msg: &RendezvousMessage,
+        peer_id: &str,
+        sender: Option<IpAddr>,
+        udp: bool,
     ) -> Option<PendingWrite> {
         let addr = try_into_v4(addr);
-        let mut tcp_punch = self.tcp_punch.lock().await;
-        let slot = &mut tcp_punch.get_mut(&addr)?.sink;
-        let sink = slot.as_ref()?;
-        match self.routes.reserve_reply(addr) {
-            punch::Reply::Reserved(queued) => Some((sink.clone(), Some(queued))),
-            punch::Reply::Duplicate => None,
-            punch::Reply::OneShot => {
-                // A route may have disappeared while we fetched the peer key.
-                // Never deliver its answer to a replacement plaintext sink.
-                let has_answer = match &msg.union {
-                    Some(rendezvous_message::Union::RelayResponse(r)) => {
-                        !r.webrtc_sdp_answer.is_empty()
-                    }
-                    Some(rendezvous_message::Union::PunchHoleResponse(r)) => {
-                        !r.webrtc_sdp_answer.is_empty()
-                    }
-                    _ => false,
-                };
-                if has_answer {
-                    return None;
-                }
-                slot.take().map(|sink| (sink, None))
-            }
+        let mut sinks = self.tcp_punch.lock().await;
+        let controller = sinks.get_mut(&addr)?;
+        if !peer_id.is_empty() && controller.peer_id.as_deref() != Some(peer_id) {
+            return None;
+        }
+        let sink = controller.sink.as_ref()?;
+        match self.routes.reserve_reply(addr, peer_id, sender) {
+            punch::Reply::Reserved(r) if !udp || r.grant.udp => Some(PendingWrite {
+                sink: sink.clone(),
+                route: Some((self.routes.clone(), r)),
+            }),
+            punch::Reply::OneShot if !udp => Some(PendingWrite {
+                sink: controller.sink.take()?,
+                route: None,
+            }),
+            _ => None,
         }
     }
 
-    async fn send_to_shared_sink(write: Option<PendingWrite>, msg: RendezvousMessage) {
-        if let Some((sink, queued)) = write {
-            // the timeout covers waiting for the sink as well
-            let send = async {
-                let mut sink = sink.lock().await;
-                Self::write_sink(&mut sink, msg, queued).await;
-            };
-            if timeout(SINK_SEND_TIMEOUT, send).await.is_err() {
-                log::debug!("Timeout writing to a tcp connection");
-            }
+    async fn send_to_shared_sink(write: PendingWrite, msg: RendezvousMessage) {
+        let send = async {
+            let mut sink = write.sink.lock().await;
+            Self::write_sink(&mut sink, msg, write.route).await;
+        };
+        if timeout(SINK_SEND_TIMEOUT, send).await.is_err() {
+            log::debug!("Timeout writing to a tcp connection");
         }
     }
 
@@ -1260,11 +1208,7 @@ impl RendezvousServer {
         }
     }
 
-    async fn write_sink(
-        sink: &mut Sink,
-        msg: RendezvousMessage,
-        queued: Option<OwnedMutexGuard<bool>>,
-    ) {
+    async fn write_sink(sink: &mut Sink, msg: RendezvousMessage, route: Option<RoutedReply>) {
         if let Ok(bytes) = msg.write_to_bytes() {
             match sink {
                 Sink::TcpStream(s, enc) => {
@@ -1276,14 +1220,18 @@ impl RendezvousServer {
                         log::debug!("tcp write failed: {}", err);
                         return;
                     }
-                    let bytes = match enc.as_mut() {
-                        Some(enc) => enc.enc(&bytes),
-                        None => bytes,
+                    let enqueue = || {
+                        let bytes = match enc.as_mut() {
+                            Some(enc) => enc.enc(&bytes),
+                            None => bytes,
+                        };
+                        s.start_send_unpin(Bytes::from(bytes)).is_ok()
                     };
-                    if s.start_send_unpin(Bytes::from(bytes)).is_ok() {
-                        if let Some(mut queued) = queued {
-                            *queued = true;
-                        }
+                    let queued = match route {
+                        Some((routes, reservation)) => reservation.enqueue(&routes, enqueue),
+                        None => enqueue(),
+                    };
+                    if queued {
                         allow_err!(std::future::poll_fn(|cx| s.poll_flush_unpin(cx)).await);
                     }
                 }
@@ -1294,34 +1242,9 @@ impl RendezvousServer {
         }
     }
 
-    #[inline]
-    async fn send_to_tcp_sync(
-        &mut self,
-        msg: RendezvousMessage,
-        addr: SocketAddr,
-    ) -> ResultType<()> {
-        let sink = self.take_tcp_sink(addr, &msg).await;
-        Self::send_to_shared_sink(sink, msg).await;
-        Ok(())
-    }
-
-    // Remembers whether the controlled peer `id` runs a client older than 1.5.0,
-    // from a reply to a waiting controller `ctl` that it sent from the host it
-    // registered from. Not over WebSocket, whose address can come from a header.
-    async fn note_peer_version(
-        &self,
-        id: &str,
-        version: &str,
-        sender: SocketAddr,
-        ctl: SocketAddr,
-        ws: bool,
-    ) {
+    // Called only after reserving a response for the requested peer.
+    async fn note_peer_version(&self, id: &str, version: &str, sender: SocketAddr, ws: bool) {
         if ws || id.is_empty() || version.is_empty() {
-            return;
-        }
-        let matches_request = self.tcp_punch.lock().await.get(&try_into_v4(ctl))
-            .is_some_and(|c| c.sink.is_some() && c.peer_id.as_deref() == Some(id));
-        if !matches_request {
             return;
         }
         if let Some(peer) = self.pm.get_in_memory(id).await {
@@ -1330,22 +1253,6 @@ impl RendezvousServer {
                 peer.legacy_punch = !punch::version_at_least(version, (1, 5, 0));
             }
         }
-    }
-
-    // What a reply to controller connection `ctl` may carry back besides the
-    // original fields (see PunchRoutes::reply_grant). Nothing over WebSocket,
-    // whose address can come from a header.
-    fn reply_grant(
-        &self,
-        ctl: SocketAddr,
-        peer_id: &str,
-        sender: SocketAddr,
-        ws: bool,
-    ) -> punch::Grant {
-        if ws {
-            return Default::default();
-        }
-        self.routes.reply_grant(ctl, peer_id, sender.ip())
     }
 
     // A WebRTC answer is passed on only for the controller's own route.
@@ -1421,7 +1328,11 @@ impl RendezvousServer {
                         let sink = sinks.get(&try_into_v4(ctl)).and_then(|c| c.sink.clone());
                         drop(sinks);
                         if let Some(sink) = sink {
-                            Self::send_to_shared_sink(Some((sink, None)), forward(ice)).await;
+                            Self::send_to_shared_sink(
+                                PendingWrite { sink, route: None },
+                                forward(ice),
+                            )
+                            .await;
                             return true;
                         }
                     }
@@ -1450,8 +1361,8 @@ impl RendezvousServer {
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
         if let Some(addr) = to_addr {
             self.tx.send(Data::Msg(msg.into(), addr))?;
-        } else {
-            self.send_to_tcp_sync(msg, addr).await?;
+        } else if let Some(write) = self.reserve_reply(addr, "", None, false).await {
+            Self::send_to_shared_sink(write, msg).await;
         }
         Ok(())
     }

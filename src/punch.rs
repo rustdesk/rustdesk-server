@@ -48,14 +48,39 @@ const LIMITER_SOURCES: usize = 65_536;
 
 pub(crate) enum Reply {
     OneShot,
-    Reserved(OwnedMutexGuard<bool>),
+    Reserved(Reservation),
     Duplicate,
 }
 
+// The owned lock identifies this particular route even if another connection
+// or a later attempt reuses its address. Dropping it before enqueue lets a
+// subsequent copy of the peer's reply try again.
+pub(crate) struct Reservation {
+    ctl: SocketAddr,
+    queued: OwnedMutexGuard<bool>,
+    pub grant: Grant,
+    pub has_webrtc: bool,
+}
+
+impl Reservation {
+    // No await between the final route check and start_send. Serialize that
+    // decision with revocation, expiry and address reuse.
+    pub fn enqueue(mut self, routes: &PunchRoutes, send: impl FnOnce() -> bool) -> bool {
+        let map = routes.lock();
+        let Some(route) = map.get(&self.ctl) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&route.queued, OwnedMutexGuard::mutex(&self.queued))
+            || !route.alive(Instant::now())
+        {
+            return false;
+        }
+        *self.queued = send();
+        *self.queued
+    }
+}
+
 struct WebRtc {
-    // A held lock reserves the only reply. Cancellation before enqueue
-    // releases it without marking the response as queued.
-    queued: Arc<hbb_common::tokio::sync::Mutex<bool>>,
     // DTLS fingerprint of the offer, the clients' ICE session key
     session_key: String,
     offers: u8,
@@ -69,8 +94,8 @@ struct Route {
     peer_ip: IpAddr,
     created: Instant,
     expires: Instant,
-    // Some(answered) once UDP punching was granted
-    udp: Option<bool>,
+    queued: Arc<hbb_common::tokio::sync::Mutex<bool>>,
+    udp: bool,
     // the controller's IPv6 address went to the peer
     v6: bool,
     webrtc: Option<WebRtc>,
@@ -101,7 +126,7 @@ pub(crate) struct Want {
 
 /// What a PunchHoleRequest may forward, and what the controlled peer's reply
 /// may carry back.
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default, Debug, PartialEq, Clone, Copy)]
 pub(crate) struct Grant {
     pub udp: bool,
     pub webrtc: bool,
@@ -278,7 +303,8 @@ impl PunchRoutes {
                     peer_ip,
                     created: now,
                     expires: now,
-                    udp: None,
+                    queued: Default::default(),
+                    udp: false,
                     v6: false,
                     webrtc: None,
                 },
@@ -292,7 +318,7 @@ impl PunchRoutes {
         }
         r.peer_ip = peer_ip;
         if udp {
-            r.udp.get_or_insert(false);
+            r.udp = true;
             grant.udp = true;
         }
         if v6 {
@@ -303,7 +329,6 @@ impl PunchRoutes {
             match r.webrtc.as_mut() {
                 None => {
                     r.webrtc = Some(WebRtc {
-                        queued: Default::default(),
                         session_key: key,
                         offers: 1,
                         to_peer: 0,
@@ -312,7 +337,7 @@ impl PunchRoutes {
                     grant.webrtc = true;
                 }
                 Some(w) if w.session_key == key => {
-                    if w.offers < MAX_UNANSWERED_OFFERS || w.queued.try_lock().is_ok_and(|q| *q) {
+                    if w.offers < MAX_UNANSWERED_OFFERS || r.queued.try_lock().is_ok_and(|q| *q) {
                         w.offers = w.offers.saturating_add(1);
                         grant.webrtc = true;
                     }
@@ -329,31 +354,17 @@ impl PunchRoutes {
         grant
     }
 
-    /// While a WebRTC route is alive the controller's sink must survive the first
-    /// response, so that the answer and later ICE candidates can reach it.
-    pub(crate) fn keeps_sink(&self, ctl: SocketAddr) -> bool {
-        let now = Instant::now();
-        self.lock()
-            .get(&try_into_v4(ctl))
-            .map(|r| r.alive(now) && r.webrtc.is_some())
-            .unwrap_or(false)
+    #[cfg(test)]
+    fn keeps_sink(&self, ctl: SocketAddr) -> bool {
+        matches!(self.reserve_reply(ctl, "", None), Reply::Reserved(r) if r.has_webrtc)
     }
 
-    /// What a reply from `sender` for `peer_id` may carry back to controller
-    /// connection `ctl`: a WebRTC answer or an IPv6 address only for the route's
-    /// own peer, and only from the host that peer registered from (IPv6: same
-    /// /64). Anybody who knows a route could send the reply otherwise.
-    pub(crate) fn reply_grant(&self, ctl: SocketAddr, peer_id: &str, sender: IpAddr) -> Grant {
-        let now = Instant::now();
-        self.lock()
-            .get(&try_into_v4(ctl))
-            .filter(|r| r.alive(now) && r.peer_id == peer_id && same_host(r.peer_ip, sender))
-            .map(|r| Grant {
-                udp: r.udp.is_some(),
-                webrtc: r.webrtc.is_some(),
-                v6: r.v6,
-            })
-            .unwrap_or_default()
+    #[cfg(test)]
+    fn reply_grant(&self, ctl: SocketAddr, peer_id: &str, sender: IpAddr) -> Grant {
+        match self.reserve_reply(ctl, peer_id, Some(sender)) {
+            Reply::Reserved(r) => r.grant,
+            _ => Grant::default(),
+        }
     }
 
     /// Counts a candidate from the controller on connection `ctl` for `peer_id`.
@@ -398,42 +409,64 @@ impl PunchRoutes {
         Ice::Forward
     }
 
-    /// Accepts the first UDP PunchHoleSent from `peer_id` for the route of
-    /// `ctl` that comes from the peer's registered host (IPv6: same /64).
-    /// Anything else is treated like a lost datagram: a UDP source proves
-    /// nothing, and it must not use up the route the peer's reply needs.
-    pub(crate) fn claim_udp(&self, ctl: SocketAddr, peer_id: &str, src: SocketAddr) -> bool {
+    // The TCP response and all copies of a UDP answer compete for the same
+    // slot. Only the registered host may supply modern fields. WebSocket
+    // addresses may come from headers, so their sender is passed as None.
+    pub(crate) fn reserve_reply(
+        &self,
+        ctl: SocketAddr,
+        peer_id: &str,
+        sender: Option<IpAddr>,
+    ) -> Reply {
+        self.reserve_at(Instant::now(), ctl, peer_id, sender)
+    }
+
+    fn reserve_at(
+        &self,
+        now: Instant,
+        ctl: SocketAddr,
+        peer_id: &str,
+        sender: Option<IpAddr>,
+    ) -> Reply {
+        let ctl = try_into_v4(ctl);
+        let map = self.lock();
+        let Some(r) = map.get(&ctl).filter(|r| r.alive(now)) else {
+            return Reply::OneShot;
+        };
+        let Ok(queued) = r.queued.clone().try_lock_owned() else {
+            return Reply::Duplicate;
+        };
+        if *queued {
+            return Reply::Duplicate;
+        }
+        let has_webrtc = r.webrtc.is_some();
+        let grant = if r.peer_id == peer_id && sender.is_some_and(|ip| same_host(r.peer_ip, ip)) {
+            Grant {
+                udp: r.udp,
+                webrtc: has_webrtc,
+                v6: r.v6,
+            }
+        } else {
+            Grant::default()
+        };
+        Reply::Reserved(Reservation {
+            ctl,
+            queued,
+            grant,
+            has_webrtc,
+        })
+    }
+
+    #[cfg(test)]
+    fn claim_udp(&self, ctl: SocketAddr, peer_id: &str, src: SocketAddr) -> bool {
         self.claim_udp_at(Instant::now(), ctl, peer_id, src)
     }
 
+    #[cfg(test)]
     fn claim_udp_at(&self, now: Instant, ctl: SocketAddr, peer_id: &str, src: SocketAddr) -> bool {
-        let mut map = self.lock();
-        let Some(r) = map.get_mut(&try_into_v4(ctl)) else {
-            return false;
-        };
-        if !r.alive(now)
-            || r.udp != Some(false)
-            || r.peer_id != peer_id
-            || !same_host(r.peer_ip, src.ip())
-        {
-            return false;
-        }
-        r.udp = Some(true);
-        true
-    }
-
-    pub(crate) fn reserve_reply(&self, ctl: SocketAddr) -> Reply {
-        let map = self.lock();
-        let Some(w) = map
-            .get(&try_into_v4(ctl))
-            .filter(|r| r.alive(Instant::now()))
-            .and_then(|r| r.webrtc.as_ref())
-        else {
-            return Reply::OneShot;
-        };
-        match w.queued.clone().try_lock_owned() {
-            Ok(queued) if !*queued => Reply::Reserved(queued),
-            _ => Reply::Duplicate,
+        match self.reserve_at(now, ctl, peer_id, Some(src.ip())) {
+            Reply::Reserved(r) if r.grant.udp => r.enqueue(self, || true),
+            _ => false,
         }
     }
 
@@ -1078,6 +1111,74 @@ mod tests {
     }
 
     #[test]
+    fn pending_replies_cannot_cross_revocation_or_address_reuse() {
+        for relay_only in [false, true] {
+            for webrtc in [false, true] {
+                let routes = PunchRoutes::default();
+                let open = || {
+                    routes.open(
+                        ctl(1),
+                        "peer01",
+                        peer_ip(),
+                        want(true, true),
+                        webrtc.then(|| FP.to_owned()),
+                    )
+                };
+                let reserve = || routes.reserve_reply(ctl(1), "peer01", Some(peer_ip()));
+                let grant = open();
+                let Reply::Reserved(old) = reserve() else {
+                    panic!("no pending reply");
+                };
+                assert_eq!(old.grant, grant);
+                if relay_only {
+                    routes.set_relay_only(true);
+                    assert!(!open().udp);
+                    routes.set_relay_only(false);
+                } else {
+                    routes.remove(ctl(1));
+                }
+                // Even a new route with identical addresses, id and grants
+                // must not accept the previous negotiation's response.
+                assert_eq!(open(), grant);
+                assert!(!old.enqueue(&routes, || panic!("stale reply was queued")));
+                let Reply::Reserved(new) = reserve() else {
+                    panic!("replacement lost its reply slot");
+                };
+                assert!(new.enqueue(&routes, || true));
+            }
+        }
+    }
+
+    #[test]
+    fn udp_and_webrtc_share_one_cancellation_safe_reply() {
+        let routes = PunchRoutes::default();
+        routes.open(
+            ctl(1),
+            "peer01",
+            peer_ip(),
+            want(true, false),
+            Some(FP.to_owned()),
+        );
+        let reserve = || routes.reserve_reply(ctl(1), "peer01", Some(peer_ip()));
+        let Reply::Reserved(first) = reserve() else {
+            panic!("expected a UDP reply slot");
+        };
+        assert!(first.grant.udp && first.grant.webrtc);
+        assert!(matches!(reserve(), Reply::Duplicate));
+        drop(first);
+        let Reply::Reserved(second) = reserve() else {
+            panic!("cancelled UDP reply consumed the slot");
+        };
+        assert!(!second.enqueue(&routes, || false));
+        let Reply::Reserved(third) = reserve() else {
+            panic!("failed enqueue consumed the slot");
+        };
+        assert!(third.grant.udp && third.grant.webrtc);
+        assert!(third.enqueue(&routes, || true));
+        assert!(matches!(reserve(), Reply::Duplicate));
+    }
+
+    #[test]
     fn test_nat_is_limited_per_source_and_in_total() {
         let limiter = RateLimiter::test_nat(TEST_NAT_GLOBAL_RATE);
         let t0 = Instant::now();
@@ -1313,17 +1414,24 @@ mod tests {
         assert!(routes.keeps_sink(ctl(1)));
         // once the peer has replied, re-sent requests keep the offer
         routes.open(ctl(2), "peer01", peer_ip(), want(false, false), key());
-        let Reply::Reserved(pending) = routes.reserve_reply(ctl(2)) else {
+        let Reply::Reserved(pending) = routes.reserve_reply(ctl(2), "peer01", Some(peer_ip()))
+        else {
             panic!("expected a reply slot");
         };
-        assert!(matches!(routes.reserve_reply(ctl(2)), Reply::Duplicate));
+        assert!(matches!(
+            routes.reserve_reply(ctl(2), "peer01", Some(peer_ip())),
+            Reply::Duplicate
+        ));
         drop(pending);
-        let Reply::Reserved(mut queued) = routes.reserve_reply(ctl(2)) else {
+        let Reply::Reserved(queued) = routes.reserve_reply(ctl(2), "peer01", Some(peer_ip()))
+        else {
             panic!("a cancelled write must release its slot");
         };
-        *queued = true;
-        drop(queued);
-        assert!(matches!(routes.reserve_reply(ctl(2)), Reply::Duplicate));
+        assert!(queued.enqueue(&routes, || true));
+        assert!(matches!(
+            routes.reserve_reply(ctl(2), "peer01", Some(peer_ip())),
+            Reply::Duplicate
+        ));
         for _ in 0..5 {
             assert!(
                 routes
