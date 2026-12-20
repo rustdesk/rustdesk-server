@@ -559,35 +559,33 @@ impl RateLimiter {
             sources,
             last_sweep,
         } = &mut *guard;
-        if !sources.contains_key(&source) {
-            // A new unproven source only gets a bucket while the global budget has
-            // something left, so spoofed sources cannot fill the table.
-            if let (false, Some((burst, rate))) = (proven, self.global) {
-                if !global.has_token(now, rate, burst) {
-                    return false;
-                }
+        // Check before allocating or debiting a source bucket. A global
+        // rejection must leave the local allowance for connected retries.
+        if let (false, Some((burst, rate))) = (proven, self.global) {
+            if !global.has_token(now, rate, burst) {
+                return false;
+            }
+        }
+        if sources.len() >= LIMITER_SOURCES && !sources.contains_key(&source) {
+            // a bucket that has refilled is the same as none; sweep at most
+            // once per refill time, so a full table costs no scan per packet
+            let refill = Duration::from_secs_f64(self.burst / self.rate);
+            if last_sweep
+                .map(|t| now.saturating_duration_since(t) >= refill)
+                .unwrap_or(true)
+            {
+                *last_sweep = Some(now);
+                sources.retain(|_, b| now.saturating_duration_since(b.last) < refill);
             }
             if sources.len() >= LIMITER_SOURCES {
-                // a bucket that has refilled is the same as none; sweep at most
-                // once per refill time, so a full table costs no scan per packet
-                let refill = Duration::from_secs_f64(self.burst / self.rate);
-                if last_sweep
-                    .map(|t| now.saturating_duration_since(t) >= refill)
-                    .unwrap_or(true)
-                {
-                    *last_sweep = Some(now);
-                    sources.retain(|_, b| now.saturating_duration_since(b.last) < refill);
-                }
-                if sources.len() >= LIMITER_SOURCES {
-                    // no bucket of its own while the table is full; a proven
-                    // source is still held to the global budget then
-                    if proven {
-                        if let Some((burst, rate)) = self.global {
-                            return global.take(now, rate, burst);
-                        }
+                // no bucket of its own while the table is full; a proven
+                // source is still held to the global budget then
+                if proven {
+                    if let Some((burst, rate)) = self.global {
+                        return global.take(now, rate, burst);
                     }
-                    return self.allow_when_full;
                 }
+                return self.allow_when_full;
             }
         }
         let bucket = sources
@@ -1084,6 +1082,20 @@ mod tests {
             .filter(|_| limiter.allow_at(t0, proven, true))
             .count();
         assert_eq!(n, TEST_NAT_BURST as usize);
+    }
+
+    #[test]
+    fn global_rejections_preserve_the_remaining_source_budget() {
+        let limiter = RateLimiter::test_nat(1);
+        let now = Instant::now();
+        let ip = "192.0.2.1".parse().unwrap();
+        assert!(limiter.allow_at(now, ip, false));
+        assert!(limiter.allow_at(now, ip, false));
+        for _ in 0..100 {
+            assert!(!limiter.allow_at(now, ip, false));
+        }
+        let remaining = (0..100).filter(|_| limiter.allow_at(now, ip, true)).count();
+        assert_eq!(remaining, TEST_NAT_BURST as usize - 2);
     }
 
     #[test]
