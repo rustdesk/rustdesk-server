@@ -12,6 +12,14 @@ use hbb_common::{
 };
 use sodiumoxide::crypto::sign;
 
+// FramedStream::next_timeout returns None for both EOF and a timeout.
+async fn assert_idle(conn: &mut FramedStream, ms: u64) {
+    assert!(
+        hbb_common::timeout(ms, conn.next()).await.is_err(),
+        "expected the connection to stay open and silent for {ms} ms"
+    );
+}
+
 async fn unknown_id_round_trip(tcp: &mut Tcp, hbbs: &Hbbs) {
     tcp.send(&msg(|m| {
         m.set_punch_hole_request(punch_hole_request("nobody1", &hbbs.key))
@@ -77,11 +85,8 @@ async fn offer_is_the_first_frame_and_signed() {
 #[tokio::test]
 async fn switched_off_sends_nothing_first() {
     let hbbs = Hbbs::start(&[("SECURE_TCP", "N")], &[]).await;
-    let mut conn = FramedStream::new(hbbs.tcp_addr(), None, 3000)
-        .await
-        .unwrap();
-    assert!(conn.next_timeout(700).await.is_none());
     let mut tcp = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::None).await;
+    assert_idle(&mut tcp.conn, 700).await;
     unknown_id_round_trip(&mut tcp, &hbbs).await;
     assert!(hbbs.log().contains("SECURE_TCP=N"));
 }
@@ -92,7 +97,7 @@ async fn cli_flag_switches_it_off() {
     let mut conn = FramedStream::new(hbbs.tcp_addr(), None, 3000)
         .await
         .unwrap();
-    assert!(conn.next_timeout(700).await.is_none());
+    assert_idle(&mut conn, 700).await;
 }
 
 #[tokio::test]
@@ -105,7 +110,7 @@ async fn nat_test_port_has_no_key_exchange() {
     };
     let addr = std::net::SocketAddr::new(ip, hbbs.nat_addr().port());
     let mut conn = FramedStream::new(addr, None, 3000).await.unwrap();
-    assert!(conn.next_timeout(700).await.is_none());
+    assert_idle(&mut conn, 700).await;
     conn.send(&msg(|m| m.set_test_nat_request(TestNatRequest::default())))
         .await
         .unwrap();
@@ -278,7 +283,7 @@ async fn speaking_first_gets_no_offer() {
         parse(&first).unwrap().union,
         Some(rendezvous_message::Union::PunchHoleResponse(_))
     ));
-    assert!(conn.next_timeout(500).await.is_none());
+    assert_idle(&mut conn, 500).await;
 }
 
 #[tokio::test]
@@ -289,7 +294,7 @@ async fn without_a_private_key_nothing_is_offered() {
     let mut conn = FramedStream::new(hbbs.tcp_addr(), None, 3000)
         .await
         .unwrap();
-    assert!(conn.next_timeout(700).await.is_none());
+    assert_idle(&mut conn, 700).await;
     assert!(hbbs.log().contains("SECURE_TCP has no effect"));
 }
 
@@ -369,11 +374,7 @@ async fn switch_values_no_0_false_off_turn_it_off() {
         let mut conn = FramedStream::new(hbbs.tcp_addr(), None, 3000)
             .await
             .unwrap();
-        assert!(
-            conn.next_timeout(900).await.is_none(),
-            "SECURE_TCP={}",
-            value
-        );
+        assert_idle(&mut conn, 900).await;
     }
     let hbbs = Hbbs::start(&[("SECURE_TCP", "maybe")], &[]).await;
     assert!(hbbs.log().contains("is neither Y nor N"));
