@@ -8,6 +8,10 @@ use hbbs::{common::*, *};
 const RMEM: usize = 0;
 
 fn main() -> ResultType<()> {
+    // Initialize the random number generator before concurrent key exchanges.
+    if sodiumoxide::init().is_err() {
+        bail!("Failed to initialize libsodium");
+    }
     let _logger = Logger::try_with_env_or_str("info")?
         .log_to_stdout()
         .format(opt_format)
