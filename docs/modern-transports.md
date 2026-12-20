@@ -268,26 +268,35 @@ A's TCP address (the `tcp_punch` key) and holds:
 
 * the target peer id;
 * B's registered IP at the time of the request (for the sender checks);
-* whether UDP was granted, and whether the UDP answer was already used;
+* whether UDP was granted;
 * whether A's IPv6 address went to B;
 * for WebRTC, the session key taken from the offer, how often the offer was
   forwarded, and the number of candidates forwarded in each direction;
-* whether a WebRTC route has a pending or queued response for A;
+* whether the route has a pending or queued response for A;
 * creation and expiry time.
 
 A route is created only by a `PunchHoleRequest` that passed every existing
 check: license key, peer exists, peer online. It is removed when A's
 connection closes or when it expires.
 
-While a WebRTC route is alive, A's TCP sink stays in `tcp_punch` after the
-first response, so that the ICE candidates can reach A. It still serves only
-one response: further replies for A's address (which anyone can forge) are
-dropped, so they cannot queue up behind a controller that stopped reading.
-The client leaves its punch loop on the first response, even for a fallback
-without SDP. An explicitly rejected WebRTC answer therefore leaves the slot
-open for a valid reply. Only one write can reserve the slot. Cancellation
-before enqueue releases it, and cancellation during flush leaves the queued
-frame in order. Without a WebRTC route, the first response consumes the sink.
+Before looking up peer state or signing a key, hbbs reserves the reply
+slot and captures the controller's original TCP sink. It checks that the
+same route is still live immediately before enqueue. Disconnect, expiry,
+eviction or a switch to relay-only mode invalidates a pending reservation,
+even if a new route already uses the same address and peer id.
+
+TCP replies and UDP copies share one slot. While a write is pending, hbbs
+drops competing replies. Cancellation before enqueue frees the slot for a
+later attempt. Cancellation during flush leaves the queued frame in order.
+An explicitly rejected WebRTC answer leaves the slot open. A legitimate
+fallback without SDP consumes it because the client leaves its punch loop
+on the first response. A live WebRTC route still allows ICE candidates
+after that response.
+
+The controller entry records the requested peer even for legacy punches
+without a modern route. A reply naming another peer cannot consume the slot
+or update that peer's version hint. A relay acknowledgement with no id
+cannot supply a version hint.
 
 The address remains reserved until disconnect. If a proxy presents a
 WebSocket with the same effective IP and port as an existing controller,
@@ -383,8 +392,8 @@ to an address taken from a packet, and `UDP_PUNCH=N` removes the reply.
   * an open punch route exists for the decoded `socket_addr` (A's address),
     created by a verified TCP `PunchHoleRequest` that asked for UDP;
   * the route's target id equals `PunchHoleSent.id`;
-  * the route is not expired and its UDP answer has not been used (B sends 3
-    copies; only the first counts);
+  * the route is still live and its reply slot is free (B sends three copies
+    and at most one response is queued);
   * the datagram's source IP matches B's registered IP (IPv4: equal; IPv6:
     same /64).
 
@@ -463,9 +472,9 @@ be abused to make a peer send packets to a third host:
   A's address cannot inject candidates without it. The DTLS fingerprint
   binding in the clients (`dtls_fingerprint_bound`, common.rs:2296) still protects against a
   man-in-the-middle.
-* **Sink lifetime**: a WebRTC route keeps A's sink at most until the route
-  expires or A disconnects, for one response and the route's candidates.
-  Every write to a kept sink gives up after 3 s, waiting for it included.
+* **Sink lifetime**: the controller entry lives until disconnect. Only a
+  live WebRTC route permits forwarding further candidates. Every write to
+  a shared sink gives up after 3 s, including time spent waiting for it.
 
 ---
 
