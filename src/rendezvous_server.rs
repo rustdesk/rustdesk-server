@@ -1,5 +1,7 @@
 use crate::common::*;
+use crate::key_exchange;
 use crate::peer::*;
+use crate::punch::{self, Ice, PunchRoutes, RateLimiter, TcpHosts};
 use hbb_common::{
     allow_err, bail,
     bytes::{Bytes, BytesMut},
@@ -16,7 +18,7 @@ use hbb_common::{
         register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
         *,
     },
-    tcp::FramedStream,
+    tcp::{Encrypt, FramedStream},
     timeout,
     tokio::{
         self,
@@ -48,18 +50,58 @@ enum Data {
 }
 
 const REG_TIMEOUT: i64 = 30_000;
+// How long a new TCP connection may speak first before the key exchange is
+// offered, see kx_offer_delay.
+const KX_OFFER_DELAY_MIN: u64 = 500;
+const KX_OFFER_DELAY_MAX: u64 = 3_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
-    TcpStream(TcpStreamSink),
+    // the key once the connection's key exchange is done
+    TcpStream(TcpStreamSink, Option<Encrypt>),
     Ws(WsSink),
 }
+type SharedSink = Arc<Mutex<Sink>>;
+type RoutedReply = (Arc<PunchRoutes>, punch::Reservation);
+
+struct PendingWrite {
+    sink: SharedSink,
+    route: Option<RoutedReply>,
+}
+
+impl PendingWrite {
+    fn grant(&self) -> punch::Grant {
+        self.route
+            .as_ref()
+            .map(|(_, r)| r.grant)
+            .unwrap_or_default()
+    }
+
+    fn has_webrtc(&self) -> bool {
+        self.route.as_ref().is_some_and(|(_, r)| r.has_webrtc)
+    }
+}
+
+struct Controller {
+    sink: Option<SharedSink>,
+    // Set only when an actual request is forwarded, including legacy punches.
+    peer_id: Option<String>,
+}
+
+type ControllerSinks = Arc<Mutex<HashMap<SocketAddr, Controller>>>;
+// write timeout for a stashed sink, so a stalled controller cannot hold it
+const SINK_SEND_TIMEOUT: u64 = 3_000;
 type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
-static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
+static SECURE_TCP: AtomicBool = AtomicBool::new(true);
+static IPV6_PUNCH: AtomicBool = AtomicBool::new(true);
+static WEBRTC: AtomicBool = AtomicBool::new(true);
+static UDP_PUNCH: AtomicBool = AtomicBool::new(true);
+// AddrMangle of an IPv6 socket address: 16 bytes address, 2 bytes port
+const MANGLED_V6_LEN: usize = 18;
 const MAX_RELAY_UUID_LEN: usize = 128;
 
 // The peer sends this uuid to whatever relay_server names, so keep control bytes out of it.
@@ -149,9 +191,27 @@ struct Inner {
     sk: Option<sign::SecretKey>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Transport {
+    WebSocket,
+    Plain,
+    Secure,
+}
+
+// IceCandidate frames a TCP connection carried
+#[derive(Default)]
+struct IceCount {
+    frames: u32,
+    misses: u32,
+}
+
 #[derive(Clone)]
 pub struct RendezvousServer {
-    tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
+    tcp_punch: ControllerSinks,
+    routes: Arc<PunchRoutes>,
+    test_nat: Arc<RateLimiter>,
+    ipv6_limits: Arc<punch::V6Limits>,
+    tcp_hosts: Arc<TcpHosts>,
     pm: PeerMap,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
@@ -207,6 +267,16 @@ impl RendezvousServer {
         };
         let mut rs = Self {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
+            routes: Default::default(),
+            test_nat: Arc::new(RateLimiter::test_nat(
+                get_arg("UDP_TEST_NAT_LIMIT")
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .unwrap_or(punch::TEST_NAT_GLOBAL_RATE),
+            )),
+            ipv6_limits: Default::default(),
+            tcp_hosts: Default::default(),
             pm,
             tx: tx.clone(),
             relay_servers: Default::default(),
@@ -237,17 +307,18 @@ impl RendezvousServer {
         log::info!("Listening on websocket {}", listener3.local_addr()?);
         log::info!("MAX_MESSAGE_KB={}", *MAX_MESSAGE >> 10);
         let test_addr = get_arg("TEST_HBBS");
-        if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {
-            ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);
+        let relay_only = get_arg("ALWAYS_USE_RELAY").eq_ignore_ascii_case("Y");
+        rs.routes.set_relay_only(relay_only);
+        log::info!("ALWAYS_USE_RELAY={}", if relay_only { "Y" } else { "N" });
+        load_switch("SECURE_TCP", &SECURE_TCP);
+        if SECURE_TCP.load(Ordering::SeqCst) && rs.inner.sk.is_none() {
+            log::warn!(
+                "SECURE_TCP has no effect: the key is not a private key, nothing to sign with"
+            );
         }
-        log::info!(
-            "ALWAYS_USE_RELAY={}",
-            if ALWAYS_USE_RELAY.load(Ordering::SeqCst) {
-                "Y"
-            } else {
-                "N"
-            }
-        );
+        load_switch("IPV6_PUNCH", &IPV6_PUNCH);
+        load_switch("WEBRTC", &WEBRTC);
+        load_switch("UDP_PUNCH", &UDP_PUNCH);
         if test_addr.to_lowercase() != "no" {
             let test_addr = if test_addr.is_empty() {
                 listener.local_addr()?
@@ -529,7 +600,27 @@ impl RendezvousServer {
                     // The supported client path sends PunchHoleRequest over TCP/WS.
                 }
                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
-                    // UDP PunchHoleSent is intentionally unsupported to avoid UDP reflection/amplification
+                    // never answered over UDP, see handle_hole_sent
+                    if UDP_PUNCH.load(Ordering::SeqCst) {
+                        self.handle_hole_sent(phs, addr, None).await;
+                    }
+                }
+                Some(rendezvous_message::Union::TestNatRequest(_)) => {
+                    // the UDP NAT test of the controller (test_udp_uat): the observed port,
+                    // nothing else, so the answer is not larger than needed, rate-limited
+                    if UDP_PUNCH.load(Ordering::SeqCst)
+                        && punch::replyable(addr)
+                        && self
+                            .test_nat
+                            .allow(addr.ip(), self.tcp_hosts.contains(addr.ip()))
+                    {
+                        let mut msg_out = RendezvousMessage::new();
+                        msg_out.set_test_nat_response(TestNatResponse {
+                            port: addr.port() as _,
+                            ..Default::default()
+                        });
+                        try_send_udp(socket, &msg_out, addr);
+                    }
                 }
                 Some(rendezvous_message::Union::LocalAddr(la)) => {
                     // UDP LocalAddr is intentionally unsupported to avoid UDP reflection/amplification
@@ -571,6 +662,35 @@ impl RendezvousServer {
         Ok(())
     }
 
+    // A proxy can give a WebSocket the same address as a native connection.
+    // Reserve the address until disconnect, even after its one-shot reply.
+    async fn stash_sink(&self, addr: SocketAddr, sink: &mut Option<Sink>) -> bool {
+        use std::collections::hash_map::Entry;
+        let mut sinks = self.tcp_punch.lock().await;
+        match (sinks.entry(try_into_v4(addr)), sink.as_ref()) {
+            (Entry::Vacant(slot), Some(_)) => {
+                slot.insert(Controller {
+                    sink: sink.take().map(|s| Arc::new(Mutex::new(s))),
+                    peer_id: None,
+                });
+                true
+            }
+            (Entry::Occupied(slot), None) => slot.get().sink.is_some(),
+            _ => false,
+        }
+    }
+
+    async fn bind_peer(&self, addr: SocketAddr, id: &str) -> bool {
+        if id.is_empty() || id.len() > MAX_PEER_ID_LEN {
+            return false;
+        }
+        let mut sinks = self.tcp_punch.lock().await;
+        let Some(controller) = sinks.get_mut(&try_into_v4(addr)) else {
+            return false;
+        };
+        controller.peer_id.get_or_insert_with(|| id.to_owned()) == id
+    }
+
     #[inline]
     async fn handle_tcp(
         &mut self,
@@ -578,14 +698,19 @@ impl RendezvousServer {
         sink: &mut Option<Sink>,
         addr: SocketAddr,
         key: &str,
-        ws: bool,
+        transport: Transport,
+        ice: &mut IceCount,
     ) -> bool {
+        let ws = transport == Transport::WebSocket;
+        let secure = transport == Transport::Secure;
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
-                Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
-                    // there maybe several attempt, so sink can be none
-                    if let Some(sink) = sink.take() {
-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+                Some(rendezvous_message::Union::PunchHoleRequest(mut ph)) => {
+                    if !secure {
+                        ph.webrtc_sdp_offer.clear();
+                    }
+                    if !self.stash_sink(addr, sink).await {
+                        return false;
                     }
                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
                     return true;
@@ -598,11 +723,13 @@ impl RendezvousServer {
                         );
                         return false;
                     }
-                    // there maybe several attempt, so sink can be none
-                    if let Some(sink) = sink.take() {
-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+                    if !self.stash_sink(addr, sink).await {
+                        return false;
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                        if !self.bind_peer(addr, &rf.id).await {
+                            return false;
+                        }
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_request_relay(relay_request_for_peer(rf, addr));
                         let peer_addr = peer.read().await.socket_addr;
@@ -618,8 +745,29 @@ impl RendezvousServer {
                         );
                         return false;
                     }
-                    let addr_b = AddrMangle::decode(&rr.socket_addr);
+                    let addr_b = decode_or_unspecified(&rr.socket_addr);
                     rr.socket_addr = Default::default();
+                    let Some(write) = self
+                        .reserve_reply(addr_b, rr.id(), (!ws).then_some(addr.ip()), false)
+                        .await
+                    else {
+                        return false;
+                    };
+                    let grant = write.grant();
+                    rr.socket_addr_v6 = if self.relay_forced(addr, addr_b) {
+                        Default::default()
+                    } else {
+                        self.reply_v6(&rr.socket_addr_v6, addr, &grant)
+                    };
+                    if !rr.webrtc_sdp_answer.is_empty()
+                        && (!secure || !self.answer_allowed(&rr.webrtc_sdp_answer, &grant))
+                    {
+                        if write.has_webrtc() {
+                            return false;
+                        }
+                        rr.webrtc_sdp_answer.clear();
+                    }
+                    self.note_peer_version(rr.id(), &rr.version, addr, ws).await;
                     let id = rr.id();
                     if !id.is_empty() {
                         let pk = self.get_pk(&rr.version, id.to_owned()).await;
@@ -635,13 +783,13 @@ impl RendezvousServer {
                         }
                     }
                     msg_out.set_relay_response(rr);
-                    allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
+                    Self::send_to_shared_sink(write, msg_out).await;
                 }
                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
-                    allow_err!(self.handle_hole_sent(phs, addr, None).await);
+                    self.handle_hole_sent(phs, addr, Some(transport)).await;
                 }
                 Some(rendezvous_message::Union::LocalAddr(la)) => {
-                    allow_err!(self.handle_local_addr(la, addr, None).await);
+                    self.handle_local_addr(la, addr, ws).await;
                 }
                 Some(rendezvous_message::Union::TestNatRequest(tar)) => {
                     let mut msg_out = RendezvousMessage::new();
@@ -657,6 +805,11 @@ impl RendezvousServer {
                     }
                     msg_out.set_test_nat_response(res);
                     Self::send_to_sink(sink, msg_out).await;
+                }
+                Some(rendezvous_message::Union::IceCandidate(ice_candidate))
+                    if secure && WEBRTC.load(Ordering::SeqCst) =>
+                {
+                    return self.handle_ice_candidate(ice_candidate, addr, ice).await;
                 }
                 Some(rendezvous_message::Union::RegisterPk(_)) => {
                     let res = register_pk_response::Result::NOT_SUPPORT;
@@ -717,70 +870,84 @@ impl RendezvousServer {
         socket.send(&msg_out, socket_addr).await
     }
 
-    #[inline]
-    async fn handle_hole_sent<'a>(
+    // A UDP PunchHoleSent reports the observed source of the peer's punch.
+    // The response goes only to the original controller over TCP. An invalid
+    // or expired UDP claim never falls back to a legacy response.
+    async fn handle_hole_sent(
         &mut self,
         phs: PunchHoleSent,
         addr: SocketAddr,
-        socket: Option<&'a mut FramedSocket>,
-    ) -> ResultType<()> {
-        // punch hole sent from B, tell A that B is ready to be connected
-        let addr_a = AddrMangle::decode(&phs.socket_addr);
+        transport: Option<Transport>,
+    ) {
+        let Some(ctl) = punch::decode_addr(&phs.socket_addr) else {
+            return;
+        };
+        let udp = transport.is_none();
+        let ws = transport == Some(Transport::WebSocket);
+        let Some(write) = self
+            .reserve_reply(ctl, &phs.id, (!ws).then_some(addr.ip()), udp)
+            .await
+        else {
+            return;
+        };
+        let grant = write.grant();
+        let webrtc_sdp_answer = if (udp || transport == Some(Transport::Secure))
+            && self.answer_allowed(&phs.webrtc_sdp_answer, &grant)
+        {
+            phs.webrtc_sdp_answer
+        } else {
+            if !phs.webrtc_sdp_answer.is_empty() && write.has_webrtc() {
+                return;
+            }
+            Default::default()
+        };
+        self.note_peer_version(&phs.id, &phs.version, addr, ws)
+            .await;
         log::debug!(
-            "{} punch hole response to {:?} from {:?}",
-            if socket.is_none() { "TCP" } else { "UDP" },
-            &addr_a,
-            &addr
+            "{} punch hole response to {:?} from {:?}, is_udp: {}",
+            if udp { "UDP" } else { "TCP" },
+            ctl,
+            addr,
+            udp
         );
-        let mut msg_out = RendezvousMessage::new();
         let mut p = PunchHoleResponse {
             socket_addr: AddrMangle::encode(addr).into(),
+            socket_addr_v6: self.reply_v6(&phs.socket_addr_v6, addr, &grant),
             pk: self.get_pk(&phs.version, phs.id).await,
-            relay_server: phs.relay_server.clone(),
+            relay_server: phs.relay_server,
+            is_udp: udp,
+            webrtc_sdp_answer,
             ..Default::default()
         };
         if let Ok(t) = phs.nat_type.enum_value() {
             p.set_nat_type(t);
         }
+        let mut msg_out = RendezvousMessage::new();
         msg_out.set_punch_hole_response(p);
-        if let Some(socket) = socket {
-            socket.send(&msg_out, addr_a).await?;
-        } else {
-            self.send_to_tcp(msg_out, addr_a).await;
-        }
-        Ok(())
+        tokio::spawn(Self::send_to_shared_sink(write, msg_out));
     }
 
-    #[inline]
-    async fn handle_local_addr<'a>(
-        &mut self,
-        la: LocalAddr,
-        addr: SocketAddr,
-        socket: Option<&'a mut FramedSocket>,
-    ) -> ResultType<()> {
-        // relay local addrs of B to A
-        let addr_a = AddrMangle::decode(&la.socket_addr);
-        log::debug!(
-            "{} local addrs response to {:?} from {:?}",
-            if socket.is_none() { "TCP" } else { "UDP" },
-            &addr_a,
-            &addr
-        );
-        let mut msg_out = RendezvousMessage::new();
+    async fn handle_local_addr(&mut self, la: LocalAddr, addr: SocketAddr, ws: bool) {
+        let ctl = decode_or_unspecified(&la.socket_addr);
+        let Some(write) = self
+            .reserve_reply(ctl, &la.id, (!ws).then_some(addr.ip()), false)
+            .await
+        else {
+            return;
+        };
+        self.note_peer_version(&la.id, &la.version, addr, ws).await;
+        log::debug!("TCP local addrs response to {:?} from {:?}", ctl, addr);
         let mut p = PunchHoleResponse {
-            socket_addr: la.local_addr.clone(),
+            socket_addr: la.local_addr,
+            socket_addr_v6: self.reply_v6(&la.socket_addr_v6, addr, &write.grant()),
             pk: self.get_pk(&la.version, la.id).await,
             relay_server: la.relay_server,
             ..Default::default()
         };
         p.set_is_local(true);
+        let mut msg_out = RendezvousMessage::new();
         msg_out.set_punch_hole_response(p);
-        if let Some(socket) = socket {
-            socket.send(&msg_out, addr_a).await?;
-        } else {
-            self.send_to_tcp(msg_out, addr_a).await;
-        }
-        Ok(())
+        tokio::spawn(Self::send_to_shared_sink(write, msg_out));
     }
 
     #[inline]
@@ -808,9 +975,13 @@ impl RendezvousServer {
         // because punch hole won't work if in the same intranet,
         // all routers will drop such self-connections.
         if let Some(peer) = self.pm.get(&id).await {
-            let (elapsed, peer_addr) = {
+            let (elapsed, peer_addr, peer_legacy) = {
                 let r = peer.read().await;
-                (r.last_reg_time.elapsed().as_millis() as i64, r.socket_addr)
+                (
+                    r.last_reg_time.elapsed().as_millis() as i64,
+                    r.socket_addr,
+                    r.legacy_punch,
+                )
             };
             if elapsed >= REG_TIMEOUT {
                 let mut msg_out = RendezvousMessage::new();
@@ -821,6 +992,9 @@ impl RendezvousServer {
                 return Ok((msg_out, None));
             }
             
+            if !self.bind_peer(addr, &id).await {
+                bail!("Invalid or changed punch target");
+            }
             // record punch hole request (from addr -> peer id/peer_addr)
             record_punch_req(
                 try_into_v4(addr).ip().to_string(),
@@ -833,7 +1007,8 @@ impl RendezvousServer {
             let peer_is_lan = self.is_lan(peer_addr);
             let is_lan = self.is_lan(addr);
             let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
-            if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
+            let relay_forced = self.routes.relay_only() || (peer_is_lan ^ is_lan);
+            if relay_forced {
                 if peer_is_lan {
                     // https://github.com/rustdesk/rustdesk-server/issues/24
                     relay_server = self.inner.local_ip.clone()
@@ -849,7 +1024,63 @@ impl RendezvousServer {
                     }
                 });
             let socket_addr = AddrMangle::encode(addr).into();
-            if same_intranet {
+            // IPv6 and WebRTC would bypass a forced relay; WebSocket clients keep the old behavior
+            let p2p = !ws && !relay_forced;
+            // UDP and IPv6 would also bypass a relay the controller asked for itself;
+            // WebRTC then stays relayed by its own ICE policy
+            // 1.4.x controllers wait up to 20 s for a failing UDP or IPv6 attempt
+            // before they relay (punch_udp), and 1.4.1 has no TCP round besides,
+            // so UDP and IPv6 start with 1.5.0; older ones get the old behavior.
+            // A 1.4.x controlled side would punch UDP instead of TCP with a
+            // protocol 1.5.0 does not answer, so it gets the old behavior too
+            // once it has replied with its version.
+            let direct = p2p
+                && !ph.force_relay
+                && punch::version_at_least(&ph.version, (1, 5, 0))
+                && !peer_legacy;
+            let mut socket_addr_v6 = Bytes::new();
+            if direct {
+                socket_addr_v6 = forward_v6(&ph.socket_addr_v6);
+                // the peer punches whatever address it gets: limit per controller
+                // and per target
+                let target = punch::decode_addr(&socket_addr_v6).map(|a| a.ip());
+                if let Some(target) = target {
+                    if !self.ipv6_limits.forward(addr.ip(), target) {
+                        log::debug!("Too many IPv6 punch requests from {:?}", addr);
+                        socket_addr_v6 = Bytes::new();
+                    }
+                }
+            }
+            let mut session_key = None;
+            if p2p && WEBRTC.load(Ordering::SeqCst) && !ph.webrtc_sdp_offer.is_empty() {
+                session_key = punch::offer_session_key(&ph.webrtc_sdp_offer);
+                if session_key.is_none() {
+                    log::debug!(
+                        "Dropped unreadable WebRTC offer ({} bytes) from {:?}",
+                        ph.webrtc_sdp_offer.len(),
+                        addr
+                    );
+                }
+            }
+            // FetchLocalAddr has no udp_port
+            let udp = direct
+                && UDP_PUNCH.load(Ordering::SeqCst)
+                && (1..=u16::MAX as i32).contains(&ph.udp_port)
+                && (!same_intranet || session_key.is_some());
+            // the route also lets the peer's IPv6 address back to this controller
+            let v6 = !socket_addr_v6.is_empty();
+            let grant = if udp || v6 || session_key.is_some() {
+                let peer_ip = try_into_v4(peer_addr).ip();
+                let want = punch::Want { udp, v6 };
+                self.routes.open(addr, &id, peer_ip, want, session_key)
+            } else {
+                Default::default()
+            };
+            if !grant.v6 {
+                socket_addr_v6 = Bytes::new();
+            }
+            // FetchLocalAddr cannot carry an offer; WebRTC works in a LAN anyway
+            if same_intranet && !grant.webrtc {
                 log::debug!(
                     "Fetch local addr {:?} {:?} request from {:?}",
                     id,
@@ -859,6 +1090,7 @@ impl RendezvousServer {
                 msg_out.set_fetch_local_addr(FetchLocalAddr {
                     socket_addr,
                     relay_server,
+                    socket_addr_v6,
                     ..Default::default()
                 });
             } else {
@@ -868,12 +1100,27 @@ impl RendezvousServer {
                     peer_addr,
                     addr
                 );
-                msg_out.set_punch_hole(PunchHole {
+                let mut punch_hole = PunchHole {
                     socket_addr,
                     nat_type: ph.nat_type,
                     relay_server,
+                    socket_addr_v6,
                     ..Default::default()
-                });
+                };
+                if grant.udp {
+                    punch_hole.udp_port = ph.udp_port;
+                }
+                if grant.webrtc {
+                    log::debug!(
+                        "WebRTC offer ({} bytes) from {:?} to {:?}",
+                        ph.webrtc_sdp_offer.len(),
+                        addr,
+                        id
+                    );
+                    punch_hole.webrtc_sdp_offer = ph.webrtc_sdp_offer;
+                    punch_hole.force_relay = ph.force_relay;
+                }
+                msg_out.set_punch_hole(punch_hole);
             }
             Ok((msg_out, Some(peer_addr)))
         } else {
@@ -915,39 +1162,192 @@ impl RendezvousServer {
         Ok(())
     }
 
-    #[inline]
-    async fn send_to_tcp(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
-        let mut tcp = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
-        tokio::spawn(async move {
-            Self::send_to_sink(&mut tcp, msg).await;
-        });
+    // Pin the original sink and route before any peer lookup or signing.
+    // Disconnect takes the same lock before removing the route and sink.
+    async fn reserve_reply(
+        &self,
+        addr: SocketAddr,
+        peer_id: &str,
+        sender: Option<IpAddr>,
+        udp: bool,
+    ) -> Option<PendingWrite> {
+        let addr = try_into_v4(addr);
+        let mut sinks = self.tcp_punch.lock().await;
+        let controller = sinks.get_mut(&addr)?;
+        if !peer_id.is_empty() && controller.peer_id.as_deref() != Some(peer_id) {
+            return None;
+        }
+        let sink = controller.sink.as_ref()?;
+        match self.routes.reserve_reply(addr, peer_id, sender) {
+            punch::Reply::Reserved(r) if !udp || r.grant.udp => Some(PendingWrite {
+                sink: sink.clone(),
+                route: Some((self.routes.clone(), r)),
+            }),
+            punch::Reply::OneShot if !udp => Some(PendingWrite {
+                sink: controller.sink.take()?,
+                route: None,
+            }),
+            _ => None,
+        }
+    }
+
+    async fn send_to_shared_sink(write: PendingWrite, msg: RendezvousMessage) {
+        let send = async {
+            let mut sink = write.sink.lock().await;
+            Self::write_sink(&mut sink, msg, write.route).await;
+        };
+        if timeout(SINK_SEND_TIMEOUT, send).await.is_err() {
+            log::debug!("Timeout writing to a tcp connection");
+        }
     }
 
     #[inline]
     async fn send_to_sink(sink: &mut Option<Sink>, msg: RendezvousMessage) {
         if let Some(sink) = sink.as_mut() {
-            if let Ok(bytes) = msg.write_to_bytes() {
-                match sink {
-                    Sink::TcpStream(s) => {
-                        allow_err!(s.send(Bytes::from(bytes)).await);
+            Self::write_sink(sink, msg, None).await;
+        }
+    }
+
+    async fn write_sink(sink: &mut Sink, msg: RendezvousMessage, route: Option<RoutedReply>) {
+        if let Ok(bytes) = msg.write_to_bytes() {
+            match sink {
+                Sink::TcpStream(s, enc) => {
+                    // Wait for room before encrypting, and queue the frame right
+                    // after: a write cancelled in between (SINK_SEND_TIMEOUT)
+                    // would use up a nonce without sending a frame, and the peer
+                    // could decrypt nothing after it.
+                    if let Err(err) = std::future::poll_fn(|cx| s.poll_ready_unpin(cx)).await {
+                        log::debug!("tcp write failed: {}", err);
+                        return;
                     }
-                    Sink::Ws(ws) => {
-                        allow_err!(ws.send(tungstenite::Message::Binary(Bytes::from(bytes))).await);
+                    let enqueue = || {
+                        let bytes = match enc.as_mut() {
+                            Some(enc) => enc.enc(&bytes),
+                            None => bytes,
+                        };
+                        s.start_send_unpin(Bytes::from(bytes)).is_ok()
+                    };
+                    let queued = match route {
+                        Some((routes, reservation)) => reservation.enqueue(&routes, enqueue),
+                        None => enqueue(),
+                    };
+                    if queued {
+                        allow_err!(std::future::poll_fn(|cx| s.poll_flush_unpin(cx)).await);
                     }
+                }
+                Sink::Ws(ws) => {
+                    allow_err!(ws.send(tungstenite::Message::Binary(Bytes::from(bytes))).await);
                 }
             }
         }
     }
 
-    #[inline]
-    async fn send_to_tcp_sync(
+    // Called only after reserving a response for the requested peer.
+    async fn note_peer_version(&self, id: &str, version: &str, sender: SocketAddr, ws: bool) {
+        if ws || id.is_empty() || version.is_empty() {
+            return;
+        }
+        if let Some(peer) = self.pm.get_in_memory(id).await {
+            let mut peer = peer.write().await;
+            if punch::same_host(peer.socket_addr.ip(), sender.ip()) {
+                peer.legacy_punch = !punch::version_at_least(version, (1, 5, 0));
+            }
+        }
+    }
+
+    // A WebRTC answer is passed on only for the controller's own route.
+    fn answer_allowed(&self, answer: &str, grant: &punch::Grant) -> bool {
+        !answer.is_empty()
+            && answer.len() <= punch::MAX_SDP_LEN
+            && WEBRTC.load(Ordering::SeqCst)
+            && grant.webrtc
+    }
+
+    // The peer's IPv6 address goes back only where the controller's went to the
+    // peer, so not past a forced relay or to a 1.4.x controller, and it counts
+    // against the per-target limit: the controller punches it.
+    fn reply_v6(&self, peer_v6: &Bytes, sender: SocketAddr, grant: &punch::Grant) -> Bytes {
+        if !grant.v6 {
+            return Bytes::new();
+        }
+        let v6 = forward_v6(peer_v6);
+        match punch::decode_addr(&v6) {
+            Some(target) if self.ipv6_limits.reply(sender.ip(), target.ip()) => v6,
+            _ => Bytes::new(),
+        }
+    }
+
+    // Trickle ICE. The controller sends its candidates on its punch connection, with
+    // the target id; the controlled side sends them on a connection of its own, with
+    // the controller's address from PunchHole. Both must match the route's session.
+    async fn handle_ice_candidate(
         &mut self,
-        msg: RendezvousMessage,
+        ice: IceCandidate,
         addr: SocketAddr,
-    ) -> ResultType<()> {
-        let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
-        Self::send_to_sink(&mut sink, msg).await;
-        Ok(())
+        count: &mut IceCount,
+    ) -> bool {
+        count.frames += 1;
+        if count.frames > punch::MAX_ICE_FRAMES {
+            log::debug!("Too many IceCandidate from {:?}", addr);
+            return false;
+        }
+        let len = ice.candidate.len();
+        let valid = len > 0
+            && len <= punch::MAX_ICE_CANDIDATE_LEN
+            && !ice.session_key.is_empty()
+            && ice.session_key.len() <= punch::MAX_SESSION_KEY_LEN;
+        let forward = |ice: IceCandidate| {
+            let mut msg_out = RendezvousMessage::new();
+            msg_out.set_ice_candidate(IceCandidate {
+                session_key: ice.session_key,
+                candidate: ice.candidate,
+                ..Default::default()
+            });
+            msg_out
+        };
+        // over the route's budget: dropped quietly; only candidates without a
+        // matching route count as misses, which close the connection
+        let mut over_budget = false;
+        if valid && ice.socket_addr.is_empty() {
+            match self.routes.ice_to_peer(addr, &ice.id, &ice.session_key) {
+                Ice::Forward => {
+                    if let Some(peer) = self.pm.get_in_memory(&ice.id).await {
+                        let peer_addr = peer.read().await.socket_addr;
+                        self.tx.send(Data::Msg(forward(ice).into(), peer_addr)).ok();
+                        return true;
+                    }
+                }
+                Ice::OverBudget => over_budget = true,
+                Ice::NoMatch => {}
+            }
+        } else if valid {
+            if let Some(ctl) = punch::decode_addr(&ice.socket_addr) {
+                let sinks = self.tcp_punch.lock().await;
+                match self.routes.ice_to_controller(ctl, &ice.session_key) {
+                    Ice::Forward => {
+                        let sink = sinks.get(&try_into_v4(ctl)).and_then(|c| c.sink.clone());
+                        drop(sinks);
+                        if let Some(sink) = sink {
+                            Self::send_to_shared_sink(
+                                PendingWrite { sink, route: None },
+                                forward(ice),
+                            )
+                            .await;
+                            return true;
+                        }
+                    }
+                    Ice::OverBudget => over_budget = true,
+                    Ice::NoMatch => {}
+                }
+            }
+        }
+        if over_budget {
+            log::debug!("IceCandidate over the route's budget from {:?}", addr);
+            return true;
+        }
+        count.misses += 1;
+        log::debug!("Dropped IceCandidate ({} bytes) from {:?}", len, addr);
+        count.misses <= punch::MAX_ICE_MISSES
     }
 
     #[inline]
@@ -961,8 +1361,8 @@ impl RendezvousServer {
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
         if let Some(addr) = to_addr {
             self.tx.send(Data::Msg(msg.into(), addr))?;
-        } else {
-            self.send_to_tcp_sync(msg, addr).await?;
+        } else if let Some(write) = self.reserve_reply(addr, "", None, false).await {
+            Self::send_to_shared_sink(write, msg).await;
         }
         Ok(())
     }
@@ -1164,17 +1564,12 @@ impl RendezvousServer {
             }
             Some("always-use-relay" | "aur") => {
                 if let Some(rs) = fds.next() {
-                    if rs.to_uppercase() == "Y" {
-                        ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);
-                    } else {
-                        ALWAYS_USE_RELAY.store(false, Ordering::SeqCst);
-                    }
-                    self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
+                    self.routes.set_relay_only(rs.eq_ignore_ascii_case("Y"));
                 } else {
                     let _ = writeln!(
                         res,
                         "ALWAYS_USE_RELAY: {:?}",
-                        ALWAYS_USE_RELAY.load(Ordering::SeqCst)
+                        self.routes.relay_only()
                     );
                 }
             }
@@ -1247,8 +1642,13 @@ impl RendezvousServer {
         log::debug!("Tcp connection from {:?}, ws: {}", addr, ws);
         let mut rs = self.clone();
         let key = key.to_owned();
+        // a controller's UDP NAT test runs while it is connected, so count the
+        // host already on accept; WebSocket addresses can come from a header,
+        // so only plain TCP counts
+        let tcp_host = (!ws).then(|| self.tcp_hosts.enter(addr.ip()));
         tokio::spawn(async move {
             allow_err!(rs.handle_listener_inner(stream, addr, &key, ws).await);
+            drop(tcp_host);
         });
     }
 
@@ -1298,26 +1698,104 @@ impl RendezvousServer {
             .await??;
             let (a, mut b) = ws_stream.split();
             sink = Some(Sink::Ws(a));
+            let mut ice = IceCount::default();
             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
                 if let tungstenite::Message::Binary(bytes) = msg {
-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                    if !self
+                        .handle_tcp(&bytes, &mut sink, addr, key, Transport::WebSocket, &mut ice)
+                        .await
+                    {
                         break;
                     }
                 }
             }
         } else {
-            let mut framed = Framed::new(stream, BytesCodec::new());
-            framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
-            let (a, mut b) = framed.split();
-            sink = Some(Sink::TcpStream(a));
-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+            let offer_delay = kx_offer_delay(tcp_rtt(&stream));
+            let mut codec = BytesCodec::new();
+            codec.set_max_packet_length(*MAX_MESSAGE);
+            let (a, mut b) = Framed::new(stream, codec).split();
+            sink = Some(Sink::TcpStream(a, None));
+            let mut first = None;
+            let mut offer = None;
+            if SECURE_TCP.load(Ordering::SeqCst) {
+                if let Some(sk) = self.inner.sk.as_ref() {
+                    // Clients that want the exchange wait for our offer. The others speak
+                    // first and often close right after; an unread offer would turn that
+                    // close into a reset, which can lose their message.
+                    match timeout(offer_delay, b.next()).await {
+                        Ok(Some(Ok(bytes))) => first = Some(bytes),
+                        Ok(_) => return Ok(()),
+                        Err(_) => match key_exchange::offer(sk) {
+                            Ok((ex, o)) => {
+                                let mut msg_out = RendezvousMessage::new();
+                                msg_out.set_key_exchange(ex);
+                                Self::send_to_sink(&mut sink, msg_out).await;
+                                offer = Some(o);
+                            }
+                            Err(err) => log::error!("Failed to offer key exchange: {}", err),
+                        },
+                    }
+                }
+            }
+            let mut dec: Option<Encrypt> = None;
+            let mut ice = IceCount::default();
+            loop {
+                let mut bytes = match first.take() {
+                    Some(bytes) => bytes,
+                    None => match timeout(30_000, b.next()).await {
+                        Ok(Some(Ok(bytes))) => bytes,
+                        _ => break,
+                    },
+                };
+                if let Some(dec) = dec.as_mut() {
+                    if dec.dec(&mut bytes).is_err() {
+                        log::debug!("Tcp connection from {:?} failed to decrypt", addr);
+                        break;
+                    }
+                } else if let Some(offer) = offer.take() {
+                    // only the first frame can answer our offer, anything else stays plaintext
+                    if let Ok(RendezvousMessage {
+                        union: Some(rendezvous_message::Union::KeyExchange(ex)),
+                        ..
+                    }) = RendezvousMessage::parse_from_bytes(&bytes)
+                    {
+                        match key_exchange::complete(&offer, &ex) {
+                            Ok(enc) => {
+                                if let Some(Sink::TcpStream(_, key)) = sink.as_mut() {
+                                    *key = Some(enc.clone());
+                                }
+                                dec = Some(enc);
+                                log::debug!(
+                                    "Tcp connection from {:?} secured, version {}",
+                                    addr,
+                                    ex.version
+                                );
+                                continue;
+                            }
+                            Err(err) => {
+                                log::debug!("Key exchange with {:?} failed: {}", addr, err);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let transport = if dec.is_some() {
+                    Transport::Secure
+                } else {
+                    Transport::Plain
+                };
+                if !self
+                    .handle_tcp(&bytes, &mut sink, addr, key, transport, &mut ice)
+                    .await
+                {
                     break;
                 }
             }
         }
         if sink.is_none() {
-            self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+            let mut sinks = self.tcp_punch.lock().await;
+            self.routes.remove(addr);
+            sinks.remove(&try_into_v4(addr));
         }
         log::debug!("Tcp connection from {:?} closed", addr);
         Ok(())
@@ -1332,7 +1810,7 @@ impl RendezvousServer {
                 Some(peer) => {
                     let pk = peer.read().await.pk.clone();
                     sign::sign(
-                        &hbb_common::message_proto::IdPk {
+                        &IdPk {
                             id,
                             pk,
                             ..Default::default()
@@ -1376,6 +1854,11 @@ impl RendezvousServer {
         Ok((key, out_sk))
     }
 
+    // the same rule handle_punch_hole_request uses to force a relay
+    fn relay_forced(&self, a: SocketAddr, b: SocketAddr) -> bool {
+        self.routes.relay_only() || (self.is_lan(a) ^ self.is_lan(b))
+    }
+
     #[inline]
     fn is_lan(&self, addr: SocketAddr) -> bool {
         if let Some(network) = &self.inner.mask {
@@ -1393,6 +1876,94 @@ impl RendezvousServer {
         }
         false
     }
+}
+
+// Sends a datagram without waiting. A failed send only drops it; returned as
+// an error, it would end the loop and rebuild the socket, which a spoofed
+// source the kernel refuses could then trigger at will.
+fn try_send_udp(socket: &FramedSocket, msg: &RendezvousMessage, addr: SocketAddr) {
+    if let (FramedSocket::Direct(framed), Ok(bytes)) = (socket, msg.write_to_bytes()) {
+        if let Err(err) = framed.get_ref().try_send_to(&bytes, addr) {
+            log::debug!("UDP reply to {:?} failed: {}", addr, err);
+        }
+    }
+}
+
+// The controlled side sends its plaintext reply at once and closes without
+// reading. The offer must not reach it before a lost first segment of that
+// reply is retransmitted (RTO: at least 200 ms, about three round trips after
+// the handshake), or the close turns into a reset that discards the reply.
+// Clients that want the exchange wait up to 18 s for it.
+fn kx_offer_delay(rtt: Option<Duration>) -> u64 {
+    let rtt = rtt.map(|d| d.as_millis() as u64).unwrap_or(0);
+    rtt.saturating_mul(4)
+        .saturating_add(100)
+        .clamp(KX_OFFER_DELAY_MIN, KX_OFFER_DELAY_MAX)
+}
+
+// The round trip the kernel measured during the TCP handshake.
+#[cfg(target_os = "linux")]
+fn tcp_rtt(stream: &TcpStream) -> Option<Duration> {
+    use hbb_common::libc;
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: tcp_info is plain data; getsockopt writes at most `len` bytes
+    // into it and reports the size it wrote.
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            &mut info as *mut libc::tcp_info as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (rc == 0 && info.tcpi_rtt > 0).then(|| Duration::from_micros(info.tcpi_rtt as u64))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tcp_rtt(_stream: &TcpStream) -> Option<Duration> {
+    None
+}
+
+// A mangled address from the network; like AddrMangle::decode, an invalid one
+// becomes 0.0.0.0:0, which matches no connection.
+fn decode_or_unspecified(bytes: &[u8]) -> SocketAddr {
+    punch::decode_addr(bytes).unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
+}
+
+// Only global IPv6 addresses with a port are passed on, and only while IPv6
+// punching is on.
+fn forward_v6(addr: &Bytes) -> Bytes {
+    if IPV6_PUNCH.load(Ordering::SeqCst) && addr.len() == MANGLED_V6_LEN && punch::global_v6(addr) {
+        addr.clone()
+    } else {
+        Bytes::new()
+    }
+}
+
+// Feature switches default to on; "N" (or no, 0, false, off) turns them off.
+fn load_switch(name: &str, switch: &AtomicBool) {
+    let value = get_arg(name).trim().to_uppercase();
+    match value.as_str() {
+        "N" | "NO" | "0" | "FALSE" | "OFF" => switch.store(false, Ordering::SeqCst),
+        "" | "Y" | "YES" | "1" | "TRUE" | "ON" => {}
+        _ => log::warn!(
+            "{}={} is neither Y nor N, the feature stays on",
+            name,
+            value
+        ),
+    }
+    log::info!(
+        "{}={}",
+        name,
+        if switch.load(Ordering::SeqCst) {
+            "Y"
+        } else {
+            "N"
+        }
+    );
 }
 
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
@@ -1584,6 +2155,108 @@ mod tests {
         let bind_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let socket = create_udp_listener(Some(bind_addr), 0, 0).await.unwrap();
         assert_eq!(socket.local_addr().unwrap().ip(), bind_addr);
+    }
+
+    #[hbb_common::tokio::test]
+    async fn a_timed_out_write_keeps_later_frames_decryptable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let key = hbb_common::sodiumoxide::crypto::secretbox::Key([7; 32]);
+        let (a, _b) = Framed::new(server, BytesCodec::new()).split();
+        let mut sink = Sink::TcpStream(a, Some(Encrypt::new(key.clone())));
+        let filler = || {
+            let mut m = RendezvousMessage::new();
+            m.set_request_relay(RequestRelay {
+                token: "t".repeat(32 * 1024),
+                ..Default::default()
+            });
+            m
+        };
+        // the client does not read, so the buffers fill up and writes time out,
+        // some while the frame is queued and some while they wait for room
+        let mut timeouts = 0;
+        for _ in 0..10_000 {
+            let write = RendezvousServer::write_sink(&mut sink, filler(), None);
+            if timeout(100, write).await.is_err() {
+                timeouts += 1;
+                if timeouts == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(timeouts, 3);
+        let mut last = RendezvousMessage::new();
+        last.set_test_nat_response(TestNatResponse {
+            port: 7,
+            ..Default::default()
+        });
+        let writer = tokio::spawn(async move {
+            RendezvousServer::write_sink(&mut sink, last, None).await;
+            sink
+        });
+        let mut client = Framed::new(client, BytesCodec::new());
+        let mut dec = Encrypt::new(key);
+        loop {
+            let mut bytes = client.next().await.unwrap().unwrap();
+            dec.dec(&mut bytes).expect("every frame must decrypt");
+            let msg = RendezvousMessage::parse_from_bytes(&bytes).unwrap();
+            if let Some(rendezvous_message::Union::TestNatResponse(r)) = msg.union {
+                assert_eq!(r.port, 7);
+                break;
+            }
+        }
+        drop(writer.await.unwrap());
+    }
+
+    #[hbb_common::tokio::test]
+    async fn an_oversized_forward_does_not_block_the_socket() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let good = receiver.local_addr().unwrap();
+        let mut big = RendezvousMessage::new();
+        big.set_request_relay(RequestRelay {
+            token: "t".repeat(65_600),
+            ..Default::default()
+        });
+        let mut small = RendezvousMessage::new();
+        small.set_test_nat_response(TestNatResponse::default());
+        let mut socket = FramedSocket::new("127.0.0.1:0").await.unwrap();
+        // a RequestRelay arrives in TCP frames up to 64 KiB, beyond one datagram
+        assert!(socket.send(&big, good).await.is_err());
+        socket.send(&small, good).await.unwrap();
+        socket.send(&small, good).await.unwrap();
+        let mut buf = [0u8; 64];
+        for _ in 0..2 {
+            let (n, _) = receiver.recv_from(&mut buf).unwrap();
+            assert!(n < 64);
+        }
+    }
+
+    #[test]
+    fn kx_offer_delay_follows_the_round_trip() {
+        let ms = |n| Some(Duration::from_millis(n));
+        assert_eq!(kx_offer_delay(None), KX_OFFER_DELAY_MIN);
+        assert_eq!(kx_offer_delay(ms(50)), KX_OFFER_DELAY_MIN);
+        assert_eq!(kx_offer_delay(ms(200)), 900);
+        assert_eq!(kx_offer_delay(ms(600)), 2_500);
+        assert_eq!(kx_offer_delay(ms(5_000)), KX_OFFER_DELAY_MAX);
+        assert_eq!(kx_offer_delay(Some(Duration::MAX)), KX_OFFER_DELAY_MAX);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[hbb_common::tokio::test]
+    async fn tcp_rtt_reads_the_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let rtt = tcp_rtt(&server).unwrap();
+        assert!(rtt < Duration::from_millis(100));
     }
 
     #[hbb_common::tokio::test]
