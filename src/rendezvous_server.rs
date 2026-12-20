@@ -24,7 +24,7 @@ use hbb_common::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        sync::{mpsc, Mutex},
+        sync::{mpsc, Mutex, OwnedMutexGuard},
         time::{interval, Duration},
     },
     tokio_util::codec::Framed,
@@ -62,6 +62,7 @@ enum Sink {
     Ws(WsSink),
 }
 type SharedSink = Arc<Mutex<Sink>>;
+type PendingWrite = (SharedSink, Option<OwnedMutexGuard<bool>>);
 type ControllerSinks = Arc<Mutex<HashMap<SocketAddr, Option<SharedSink>>>>;
 // write timeout for a stashed sink, so a stalled controller cannot hold it
 const SINK_SEND_TIMEOUT: u64 = 3_000;
@@ -1172,7 +1173,7 @@ impl RendezvousServer {
 
     #[inline]
     async fn send_to_tcp(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
-        let sink = self.take_tcp_sink(addr).await;
+        let sink = self.take_tcp_sink(addr, &msg).await;
         tokio::spawn(async move {
             Self::send_to_shared_sink(sink, msg).await;
         });
@@ -1181,26 +1182,44 @@ impl RendezvousServer {
     // A stashed sink serves one response. A WebRTC route keeps it for the ICE
     // candidates afterwards, but no further response: replies can be forged by
     // anyone and must not queue up behind a controller that stopped reading.
-    async fn take_tcp_sink(&self, addr: SocketAddr) -> Option<SharedSink> {
+    async fn take_tcp_sink(
+        &self,
+        addr: SocketAddr,
+        msg: &RendezvousMessage,
+    ) -> Option<PendingWrite> {
         let addr = try_into_v4(addr);
         let mut tcp_punch = self.tcp_punch.lock().await;
         let slot = tcp_punch.get_mut(&addr)?;
-        if self.routes.keeps_sink(addr) {
-            if self.routes.replied(addr) {
-                return None;
+        let sink = slot.as_ref()?;
+        match self.routes.reserve_reply(addr) {
+            punch::Reply::Reserved(queued) => Some((sink.clone(), Some(queued))),
+            punch::Reply::Duplicate => None,
+            punch::Reply::OneShot => {
+                // A route may have disappeared while we fetched the peer key.
+                // Never deliver its answer to a replacement plaintext sink.
+                let has_answer = match &msg.union {
+                    Some(rendezvous_message::Union::RelayResponse(r)) => {
+                        !r.webrtc_sdp_answer.is_empty()
+                    }
+                    Some(rendezvous_message::Union::PunchHoleResponse(r)) => {
+                        !r.webrtc_sdp_answer.is_empty()
+                    }
+                    _ => false,
+                };
+                if has_answer {
+                    return None;
+                }
+                slot.take().map(|sink| (sink, None))
             }
-            slot.clone()
-        } else {
-            slot.take()
         }
     }
 
-    async fn send_to_shared_sink(sink: Option<SharedSink>, msg: RendezvousMessage) {
-        if let Some(sink) = sink {
+    async fn send_to_shared_sink(write: Option<PendingWrite>, msg: RendezvousMessage) {
+        if let Some((sink, queued)) = write {
             // the timeout covers waiting for the sink as well
             let send = async {
                 let mut sink = sink.lock().await;
-                Self::write_sink(&mut sink, msg).await;
+                Self::write_sink(&mut sink, msg, queued).await;
             };
             if timeout(SINK_SEND_TIMEOUT, send).await.is_err() {
                 log::debug!("Timeout writing to a tcp connection");
@@ -1211,11 +1230,15 @@ impl RendezvousServer {
     #[inline]
     async fn send_to_sink(sink: &mut Option<Sink>, msg: RendezvousMessage) {
         if let Some(sink) = sink.as_mut() {
-            Self::write_sink(sink, msg).await;
+            Self::write_sink(sink, msg, None).await;
         }
     }
 
-    async fn write_sink(sink: &mut Sink, msg: RendezvousMessage) {
+    async fn write_sink(
+        sink: &mut Sink,
+        msg: RendezvousMessage,
+        queued: Option<OwnedMutexGuard<bool>>,
+    ) {
         if let Ok(bytes) = msg.write_to_bytes() {
             match sink {
                 Sink::TcpStream(s, enc) => {
@@ -1232,6 +1255,9 @@ impl RendezvousServer {
                         None => bytes,
                     };
                     if s.start_send_unpin(Bytes::from(bytes)).is_ok() {
+                        if let Some(mut queued) = queued {
+                            *queued = true;
+                        }
                         allow_err!(std::future::poll_fn(|cx| s.poll_flush_unpin(cx)).await);
                     }
                 }
@@ -1248,7 +1274,7 @@ impl RendezvousServer {
         msg: RendezvousMessage,
         addr: SocketAddr,
     ) -> ResultType<()> {
-        let sink = self.take_tcp_sink(addr).await;
+        let sink = self.take_tcp_sink(addr, &msg).await;
         Self::send_to_shared_sink(sink, msg).await;
         Ok(())
     }
@@ -1369,8 +1395,8 @@ impl RendezvousServer {
                     Ice::Forward => {
                         let sink = sinks.get(&try_into_v4(ctl)).cloned().flatten();
                         drop(sinks);
-                        if sink.is_some() {
-                            Self::send_to_shared_sink(sink, forward(ice)).await;
+                        if let Some(sink) = sink {
+                            Self::send_to_shared_sink(Some((sink, None)), forward(ice)).await;
                             return true;
                         }
                     }
@@ -2217,7 +2243,7 @@ mod tests {
         // some while the frame is queued and some while they wait for room
         let mut timeouts = 0;
         for _ in 0..10_000 {
-            let write = RendezvousServer::write_sink(&mut sink, filler());
+            let write = RendezvousServer::write_sink(&mut sink, filler(), None);
             if timeout(100, write).await.is_err() {
                 timeouts += 1;
                 if timeouts == 3 {
@@ -2232,7 +2258,7 @@ mod tests {
             ..Default::default()
         });
         let writer = tokio::spawn(async move {
-            RendezvousServer::write_sink(&mut sink, last).await;
+            RendezvousServer::write_sink(&mut sink, last, None).await;
             sink
         });
         let mut client = Framed::new(client, BytesCodec::new());

@@ -798,14 +798,16 @@ async fn plaintext_tcp_cannot_signal_webrtc() {
     send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, CANDIDATE).await;
     assert!(ice_conn.closed_within(3000).await);
     let mut reply = Tcp::connect(&hbbs, PEER_IP, Kx::None).await;
-    reply.send(&msg(|m| {
-        m.set_punch_hole_sent(PunchHoleSent {
-            id: "peer01".to_owned(),
-            socket_addr: ph.socket_addr.clone(),
-            webrtc_sdp_answer: answer(),
-            ..Default::default()
-        })
-    })).await;
+    reply
+        .send(&msg(|m| {
+            m.set_punch_hole_sent(PunchHoleSent {
+                id: "peer01".to_owned(),
+                socket_addr: ph.socket_addr.clone(),
+                webrtc_sdp_answer: answer(),
+                ..Default::default()
+            })
+        }))
+        .await;
     assert_idle(&mut ctl.conn, 300).await;
     let _reply = answer_over_tcp(&hbbs, &ph, answer()).await;
     let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();

@@ -5,7 +5,7 @@
 // always belong to a request that passed the TCP checks (licence key, peer
 // online, relay policy, version). Routes are keyed by the controller's TCP
 // address (the tcp_punch key), bounded in number, and expire.
-use hbb_common::try_into_v4;
+use hbb_common::{tokio::sync::OwnedMutexGuard, try_into_v4};
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -46,7 +46,16 @@ const IPV6_FORWARD_BURST: f64 = 60.0;
 const IPV6_FORWARD_RATE: f64 = 1.0;
 const LIMITER_SOURCES: usize = 65_536;
 
+pub(crate) enum Reply {
+    OneShot,
+    Reserved(OwnedMutexGuard<bool>),
+    Duplicate,
+}
+
 struct WebRtc {
+    // A held lock reserves the only reply. Cancellation before enqueue
+    // releases it without marking the response as queued.
+    queued: Arc<hbb_common::tokio::sync::Mutex<bool>>,
     // DTLS fingerprint of the offer, the clients' ICE session key
     session_key: String,
     offers: u8,
@@ -60,8 +69,6 @@ struct Route {
     peer_ip: IpAddr,
     created: Instant,
     expires: Instant,
-    // a response reached the controller
-    replied: bool,
     // Some(answered) once UDP punching was granted
     udp: Option<bool>,
     // the controller's IPv6 address went to the peer
@@ -271,7 +278,6 @@ impl PunchRoutes {
                     peer_ip,
                     created: now,
                     expires: now,
-                    replied: false,
                     udp: None,
                     v6: false,
                     webrtc: None,
@@ -297,6 +303,7 @@ impl PunchRoutes {
             match r.webrtc.as_mut() {
                 None => {
                     r.webrtc = Some(WebRtc {
+                        queued: Default::default(),
                         session_key: key,
                         offers: 1,
                         to_peer: 0,
@@ -305,7 +312,7 @@ impl PunchRoutes {
                     grant.webrtc = true;
                 }
                 Some(w) if w.session_key == key => {
-                    if r.replied || w.offers < MAX_UNANSWERED_OFFERS {
+                    if w.offers < MAX_UNANSWERED_OFFERS || w.queued.try_lock().is_ok_and(|q| *q) {
                         w.offers = w.offers.saturating_add(1);
                         grant.webrtc = true;
                     }
@@ -415,12 +422,18 @@ impl PunchRoutes {
         true
     }
 
-    /// Notes that a response from the peer is going to controller connection
-    /// `ctl`; returns whether one had already gone there.
-    pub(crate) fn replied(&self, ctl: SocketAddr) -> bool {
-        match self.lock().get_mut(&try_into_v4(ctl)) {
-            Some(r) => std::mem::replace(&mut r.replied, true),
-            None => false,
+    pub(crate) fn reserve_reply(&self, ctl: SocketAddr) -> Reply {
+        let map = self.lock();
+        let Some(w) = map
+            .get(&try_into_v4(ctl))
+            .filter(|r| r.alive(Instant::now()))
+            .and_then(|r| r.webrtc.as_ref())
+        else {
+            return Reply::OneShot;
+        };
+        match w.queued.clone().try_lock_owned() {
+            Ok(queued) if !*queued => Reply::Reserved(queued),
+            _ => Reply::Duplicate,
         }
     }
 
@@ -1300,7 +1313,17 @@ mod tests {
         assert!(routes.keeps_sink(ctl(1)));
         // once the peer has replied, re-sent requests keep the offer
         routes.open(ctl(2), "peer01", peer_ip(), want(false, false), key());
-        routes.replied(ctl(2));
+        let Reply::Reserved(pending) = routes.reserve_reply(ctl(2)) else {
+            panic!("expected a reply slot");
+        };
+        assert!(matches!(routes.reserve_reply(ctl(2)), Reply::Duplicate));
+        drop(pending);
+        let Reply::Reserved(mut queued) = routes.reserve_reply(ctl(2)) else {
+            panic!("a cancelled write must release its slot");
+        };
+        *queued = true;
+        drop(queued);
+        assert!(matches!(routes.reserve_reply(ctl(2)), Reply::Duplicate));
         for _ in 0..5 {
             assert!(
                 routes
