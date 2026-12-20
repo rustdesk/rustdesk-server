@@ -733,3 +733,36 @@ async fn forged_replies_do_not_mark_a_peer_legacy() {
     );
     drop(ctl);
 }
+
+#[tokio::test]
+async fn version_hint_requires_the_requested_peer_even_on_a_shared_host() {
+    let hbbs = Hbbs::start(&[], &[]).await;
+    let first = Peer::register(&hbbs, "peer01").await;
+    let second = Peer::register(&hbbs, "peer02").await;
+    // A legacy request has no modern route. Its target still matters.
+    let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::None).await;
+    ctl.send(&msg(|m| {
+        m.set_punch_hole_request(punch_hole_request("peer01", &hbbs.key))
+    }))
+    .await;
+    let ph = first.expect(3000, pick_punch_hole).await.unwrap();
+    let mut reply = Tcp::connect(&hbbs, PEER_IP, Kx::None).await;
+    reply
+        .send(&msg(|m| {
+            m.set_punch_hole_sent(PunchHoleSent {
+                socket_addr: ph.socket_addr,
+                id: "peer02".to_owned(),
+                version: "1.4.9".to_owned(),
+                ..Default::default()
+            })
+        }))
+        .await;
+    assert!(reply.closed_within(3000).await);
+
+    let mut ctl2 = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::None).await;
+    let mut req = punch_hole_request("peer02", &hbbs.key);
+    req.udp_port = 40000;
+    ctl2.send(&msg(|m| m.set_punch_hole_request(req))).await;
+    let ph = second.expect(3000, pick_punch_hole).await.unwrap();
+    assert_eq!(ph.udp_port, 40000);
+}

@@ -63,7 +63,13 @@ enum Sink {
 }
 type SharedSink = Arc<Mutex<Sink>>;
 type PendingWrite = (SharedSink, Option<OwnedMutexGuard<bool>>);
-type ControllerSinks = Arc<Mutex<HashMap<SocketAddr, Option<SharedSink>>>>;
+struct Controller {
+    sink: Option<SharedSink>,
+    // Set only when an actual request is forwarded, including legacy punches.
+    peer_id: Option<String>,
+}
+
+type ControllerSinks = Arc<Mutex<HashMap<SocketAddr, Controller>>>;
 // write timeout for a stashed sink, so a stalled controller cannot hold it
 const SINK_SEND_TIMEOUT: u64 = 3_000;
 type Sender = mpsc::UnboundedSender<Data>;
@@ -644,12 +650,26 @@ impl RendezvousServer {
         let mut sinks = self.tcp_punch.lock().await;
         match (sinks.entry(try_into_v4(addr)), sink.as_ref()) {
             (Entry::Vacant(slot), Some(_)) => {
-                slot.insert(sink.take().map(|s| Arc::new(Mutex::new(s))));
+                slot.insert(Controller {
+                    sink: sink.take().map(|s| Arc::new(Mutex::new(s))),
+                    peer_id: None,
+                });
                 true
             }
-            (Entry::Occupied(slot), None) => slot.get().is_some(),
+            (Entry::Occupied(slot), None) => slot.get().sink.is_some(),
             _ => false,
         }
+    }
+
+    async fn bind_peer(&self, addr: SocketAddr, id: &str) -> bool {
+        if id.is_empty() || id.len() > MAX_PEER_ID_LEN {
+            return false;
+        }
+        let mut sinks = self.tcp_punch.lock().await;
+        let Some(controller) = sinks.get_mut(&try_into_v4(addr)) else {
+            return false;
+        };
+        controller.peer_id.get_or_insert_with(|| id.to_owned()) == id
     }
 
     #[inline]
@@ -688,6 +708,9 @@ impl RendezvousServer {
                         return false;
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                        if !self.bind_peer(addr, &rf.id).await {
+                            return false;
+                        }
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_request_relay(relay_request_for_peer(rf, addr));
                         let peer_addr = peer.read().await.socket_addr;
@@ -1004,6 +1027,9 @@ impl RendezvousServer {
                 return Ok((msg_out, None));
             }
             
+            if !self.bind_peer(addr, &id).await {
+                bail!("Invalid or changed punch target");
+            }
             // record punch hole request (from addr -> peer id/peer_addr)
             record_punch_req(
                 try_into_v4(addr).ip().to_string(),
@@ -1189,7 +1215,7 @@ impl RendezvousServer {
     ) -> Option<PendingWrite> {
         let addr = try_into_v4(addr);
         let mut tcp_punch = self.tcp_punch.lock().await;
-        let slot = tcp_punch.get_mut(&addr)?;
+        let slot = &mut tcp_punch.get_mut(&addr)?.sink;
         let sink = slot.as_ref()?;
         match self.routes.reserve_reply(addr) {
             punch::Reply::Reserved(queued) => Some((sink.clone(), Some(queued))),
@@ -1293,10 +1319,9 @@ impl RendezvousServer {
         if ws || id.is_empty() || version.is_empty() {
             return;
         }
-        if !matches!(
-            self.tcp_punch.lock().await.get(&try_into_v4(ctl)),
-            Some(Some(_))
-        ) {
+        let matches_request = self.tcp_punch.lock().await.get(&try_into_v4(ctl))
+            .is_some_and(|c| c.sink.is_some() && c.peer_id.as_deref() == Some(id));
+        if !matches_request {
             return;
         }
         if let Some(peer) = self.pm.get_in_memory(id).await {
@@ -1393,7 +1418,7 @@ impl RendezvousServer {
                 let sinks = self.tcp_punch.lock().await;
                 match self.routes.ice_to_controller(ctl, &ice.session_key) {
                     Ice::Forward => {
-                        let sink = sinks.get(&try_into_v4(ctl)).cloned().flatten();
+                        let sink = sinks.get(&try_into_v4(ctl)).and_then(|c| c.sink.clone());
                         drop(sinks);
                         if let Some(sink) = sink {
                             Self::send_to_shared_sink(Some((sink, None)), forward(ice)).await;
