@@ -359,21 +359,27 @@ async fn old_style_requests_match_the_original() {
     }
 }
 
-// 1.4.9 sends udp_port and socket_addr_v6 with UDP/IPv6 on; with every switch
-// off they are dropped like the original does.
+fn udp_and_v6(r: &mut PunchHoleRequest) {
+    r.udp_port = 40000;
+    r.socket_addr_v6 = mangle("[2001:db8::a]:40001".parse().unwrap());
+}
+
 #[tokio::test]
 #[ignore = "needs HBBS_BASELINE_BIN, see the top of this file"]
 async fn new_fields_with_switches_off_match_the_original() {
-    let baseline = baseline_bin();
     fn new_fields(r: &mut PunchHoleRequest) {
-        r.udp_port = 40000;
-        r.socket_addr_v6 = mangle("[2001:db8::a]:40001".parse().unwrap());
-        r.webrtc_sdp_offer = "webrtc://e30=".to_owned();
+        udp_and_v6(r);
+        r.webrtc_sdp_offer = offer();
+    }
+    let baseline = baseline_bin();
+    compare(&baseline, &ALL_OFF, "1.4.9", udp_and_v6).await;
+    // Without force_relay, all three fields would be forwarded by default.
+    compare(&baseline, &ALL_OFF, "1.5.0", new_fields).await;
+    compare(&baseline, &ALL_OFF, "1.5.0", |r| {
+        new_fields(r);
         r.force_relay = true;
-    }
-    for version in ["1.4.9", "1.5.0"] {
-        compare(&baseline, &ALL_OFF, version, new_fields).await;
-    }
+    })
+    .await;
 }
 
 // 1.4.x controllers send udp_port and socket_addr_v6 when UDP/IPv6 is on; with
@@ -382,10 +388,6 @@ async fn new_fields_with_switches_off_match_the_original() {
 #[ignore = "needs HBBS_BASELINE_BIN, see the top of this file"]
 async fn new_fields_from_1_4_controllers_match_the_original() {
     let baseline = baseline_bin();
-    fn udp_and_v6(r: &mut PunchHoleRequest) {
-        r.udp_port = 40000;
-        r.socket_addr_v6 = mangle("[2001:db8::a]:40001".parse().unwrap());
-    }
     for version in ["1.4.0", "1.4.1", "1.4.9"] {
         compare(&baseline, &[], version, udp_and_v6).await;
     }

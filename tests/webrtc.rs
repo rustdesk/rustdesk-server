@@ -9,22 +9,7 @@ use common::*;
 use hbb_common::{bytes::Bytes, rendezvous_proto::*, tokio};
 use std::time::Duration;
 
-const FP: &str = "sha-256 97:52:D6:1F:1E:87:6C:DA:B8:21:95:64:A5:85:89:FA:02:71:C7:4D:B3:FD:25:92:40:FB:6B:65:24:3C:79:88";
 const CANDIDATE: &str = r#"{"candidate":"candidate:1 1 udp 2130706431 192.168.1.5 50000 typ host","sdpMid":"0","sdpMLineIndex":0,"usernameFragment":"abcd"}"#;
-
-fn endpoint(kind: &str, fp: &str, pad: usize) -> String {
-    let sdp = format!(
-        "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=fingerprint:{}\r\na=group:BUNDLE 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:abcd\r\na=ice-pwd:{}\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n",
-        fp,
-        "p".repeat(24 + pad)
-    );
-    let json = serde_json::json!({"type": kind, "sdp": sdp, "ice_policy": "all"});
-    format!("webrtc://{}", base64::encode(json.to_string()))
-}
-
-fn offer() -> String {
-    endpoint("offer", FP, 0)
-}
 
 fn answer() -> String {
     endpoint("answer", "sha-256 AA:BB", 0)
