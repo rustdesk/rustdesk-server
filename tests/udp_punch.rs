@@ -490,10 +490,16 @@ async fn same_intranet_without_offer_keeps_fetch_local_addr() {
 #[tokio::test]
 async fn udp_routes_expire() {
     let Punch {
-        hbbs, mut ctl, ph, ..
-    } = start_udp_punch(Kx::None).await;
+        hbbs,
+        peer,
+        mut ctl,
+        ph,
+    } = start_udp_punch(Kx::V1).await;
+    assert!(ctl.secured);
     tokio::time::sleep(Duration::from_secs(20)).await;
-    // keeps the connection without touching the route (an unmatched candidate)
+    peer.keep_alive().await;
+    // Only an encrypted connection accepts this unmatched ICE candidate.
+    // It resets the TCP idle timer without refreshing the UDP route.
     ctl.send(&msg(|m| {
         m.set_ice_candidate(IceCandidate {
             id: "peer01".to_owned(),
@@ -503,10 +509,22 @@ async fn udp_routes_expire() {
         })
     }))
     .await;
-    tokio::time::sleep(Duration::from_secs(11)).await;
+    // A disconnect would also remove the route, so fail on EOF.
+    assert_idle(&mut ctl.conn, 11_000).await;
     let punch = udp_socket(PEER_IP).await;
     send_hole_sent(&punch, &hbbs, &ph.socket_addr, "peer01", None).await;
-    assert!(ctl.expect(1000, pick_punch_hole_response).await.is_none());
+    assert_idle(&mut ctl.conn, 1000).await;
+
+    // The same connection still accepts a reply for a fresh route.
+    let mut req = punch_hole_request("peer01", &hbbs.key);
+    req.udp_port = ph.udp_port;
+    ctl.send(&msg(|m| m.set_punch_hole_request(req))).await;
+    let fresh = peer.expect(3000, pick_punch_hole).await.unwrap();
+    assert_eq!(fresh.udp_port, ph.udp_port);
+    send_hole_sent(&punch, &hbbs, &fresh.socket_addr, "peer01", None).await;
+    let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
+    assert!(res.is_udp);
+    assert_eq!(demangle(&res.socket_addr), punch.local_addr().unwrap());
 }
 
 // Spoofed sources can use up the global answer budget; a controller whose TCP
