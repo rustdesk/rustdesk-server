@@ -2,9 +2,9 @@
 // sequences (no new fields, as clients up to 1.5.0 send them with UDP, IPv6
 // and WebRTC off) go to the original binary and to this one, and the observed
 // replies must be the same. The tests need an hbbs built from the commit
-// before these connection types (08cd442) and are therefore ignored by a
+// before these connection types (691a45e) and are therefore ignored by a
 // plain `cargo test`:
-//   git worktree add ../hbbs-original 08cd442
+//   git worktree add ../hbbs-original 691a45e
 //   (cd ../hbbs-original && git submodule update --init --recursive \
 //     && cargo build --release)
 //   HBBS_BASELINE_BIN=../hbbs-original/target/release/hbbs \

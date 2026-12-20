@@ -195,11 +195,24 @@ async fn a_late_key_exchange_is_not_accepted() {
 }
 
 #[tokio::test]
-async fn oversized_frame_closes_the_connection() {
-    let hbbs = Hbbs::start(&[], &[]).await;
-    let mut tcp = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::None).await;
-    tcp.send_raw(vec![0u8; 70 * 1024]).await;
-    assert!(tcp.closed_within(3000).await);
+async fn encrypted_frames_use_the_configured_message_limit() {
+    // Use a valid request so a parse failure cannot masquerade as a size rejection.
+    for (limit, accepted) in [("64", false), ("80", true)] {
+        let hbbs = Hbbs::start(&[("MAX_MESSAGE_KB", limit)], &[]).await;
+        let mut tcp = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::V1).await;
+        let mut req = punch_hole_request("nobody1", &hbbs.key);
+        req.token = "x".repeat(70 * 1024);
+        tcp.send(&msg(|m| m.set_punch_hole_request(req))).await;
+        if accepted {
+            let res = tcp.expect(3000, pick_punch_hole_response).await.unwrap();
+            assert_eq!(
+                res.failure.enum_value(),
+                Ok(punch_hole_response::Failure::ID_NOT_EXIST)
+            );
+        } else {
+            assert!(tcp.closed_within(3000).await);
+        }
+    }
 }
 
 // TCP punch over an encrypted controller connection: the controlled side's

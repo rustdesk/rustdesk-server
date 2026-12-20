@@ -121,6 +121,7 @@ impl Hbbs {
                 "WEBRTC",
                 "UDP_PUNCH",
                 "ALWAYS_USE_RELAY",
+                "MAX_MESSAGE_KB",
             ] {
                 cmd.env_remove(k);
             }
