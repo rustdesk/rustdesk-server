@@ -123,7 +123,6 @@ impl<'a> Observer<'a> {
                 r.id,
                 r.secure
             ),
-            Some(TestNatResponse(r)) => format!("TestNatResponse port_ok={} cu={}", r.port > 0, r.cu.is_some()),
             Some(RegisterPkResponse(r)) => format!("RegisterPkResponse {:?}", r.result.enum_value()),
             Some(RegisterPeerResponse(r)) => format!("RegisterPeerResponse request_pk={}", r.request_pk),
             Some(other) => format!("{:?}", other),
@@ -287,7 +286,16 @@ async fn old_style_transcript(
         })
     }))
     .await;
-    o.note("tcp nat test", tcp.recv(3000).await.and_then(|m| m.union));
+    let Some(rendezvous_message::Union::TestNatResponse(res)) =
+        tcp.recv(3000).await.and_then(|m| m.union)
+    else {
+        panic!("expected a TCP TestNatResponse");
+    };
+    assert_eq!(res.port, i32::from(tcp.local_addr().port()));
+    o.lines.push(format!(
+        "tcp nat test: TestNatResponse port=source cu={}",
+        res.cu.is_some()
+    ));
 
     // a client that stays silent gets a KeyExchange first, which every client
     // skips (get_next_nonkeyexchange_msg) before it sends its request
