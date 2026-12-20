@@ -103,6 +103,7 @@ pub(crate) struct Grant {
 
 #[derive(Default)]
 struct RouteTable {
+    relay_only: bool,
     map: HashMap<SocketAddr, Route>,
     // routes per controller source (IPv4 address or IPv6 /64)
     per_source: HashMap<IpAddr, usize>,
@@ -206,6 +207,21 @@ impl PunchRoutes {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn relay_only(&self) -> bool {
+        self.lock().relay_only
+    }
+
+    // Serialize revocation with open_at, including requests that started
+    // before the console command. Turning it off cannot revive old grants.
+    pub(crate) fn set_relay_only(&self, enabled: bool) {
+        let mut table = self.lock();
+        table.relay_only = enabled;
+        if enabled {
+            table.map.clear();
+            table.per_source.clear();
+        }
+    }
+
     /// Opens or refreshes the route of controller connection `ctl` to `peer_id`.
     /// A connection keeps the peer and the session key it started with.
     pub(crate) fn open(
@@ -232,6 +248,9 @@ impl PunchRoutes {
         let ctl = try_into_v4(ctl);
         let mut grant = Grant::default();
         let mut map = self.lock();
+        if map.relay_only {
+            return grant;
+        }
         if map.get(&ctl).map(|r| !r.alive(now)).unwrap_or(false) {
             map.remove(&ctl);
         }

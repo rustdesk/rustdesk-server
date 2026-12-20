@@ -346,6 +346,14 @@ pub enum Kx {
     V1,
 }
 
+// FramedStream::next_timeout returns None for both EOF and a timeout.
+pub async fn assert_idle(conn: &mut FramedStream, ms: u64) {
+    assert!(
+        hbb_common::timeout(ms, conn.next()).await.is_err(),
+        "expected the connection to stay open and silent for {ms} ms"
+    );
+}
+
 pub struct Tcp {
     pub conn: FramedStream,
     pub secured: bool,

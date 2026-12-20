@@ -12,14 +12,6 @@ use hbb_common::{
 };
 use sodiumoxide::crypto::sign;
 
-// FramedStream::next_timeout returns None for both EOF and a timeout.
-async fn assert_idle(conn: &mut FramedStream, ms: u64) {
-    assert!(
-        hbb_common::timeout(ms, conn.next()).await.is_err(),
-        "expected the connection to stay open and silent for {ms} ms"
-    );
-}
-
 async fn unknown_id_round_trip(tcp: &mut Tcp, hbbs: &Hbbs) {
     tcp.send(&msg(|m| {
         m.set_punch_hole_request(punch_hole_request("nobody1", &hbbs.key))

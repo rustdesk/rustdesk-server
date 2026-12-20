@@ -69,7 +69,6 @@ type Receiver = mpsc::UnboundedReceiver<Data>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
-static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
 static SECURE_TCP: AtomicBool = AtomicBool::new(true);
 static IPV6_PUNCH: AtomicBool = AtomicBool::new(true);
 static WEBRTC: AtomicBool = AtomicBool::new(true);
@@ -274,17 +273,9 @@ impl RendezvousServer {
         log::info!("Listening on websocket {}", listener3.local_addr()?);
         log::info!("MAX_MESSAGE_KB={}", *MAX_MESSAGE >> 10);
         let test_addr = get_arg("TEST_HBBS");
-        if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {
-            ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);
-        }
-        log::info!(
-            "ALWAYS_USE_RELAY={}",
-            if ALWAYS_USE_RELAY.load(Ordering::SeqCst) {
-                "Y"
-            } else {
-                "N"
-            }
-        );
+        let relay_only = get_arg("ALWAYS_USE_RELAY").eq_ignore_ascii_case("Y");
+        rs.routes.set_relay_only(relay_only);
+        log::info!("ALWAYS_USE_RELAY={}", if relay_only { "Y" } else { "N" });
         load_switch("SECURE_TCP", &SECURE_TCP);
         if SECURE_TCP.load(Ordering::SeqCst) && rs.inner.sk.is_none() {
             log::warn!(
@@ -990,7 +981,7 @@ impl RendezvousServer {
             let peer_is_lan = self.is_lan(peer_addr);
             let is_lan = self.is_lan(addr);
             let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
-            let relay_forced = ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan);
+            let relay_forced = self.routes.relay_only() || (peer_is_lan ^ is_lan);
             if relay_forced {
                 if peer_is_lan {
                     // https://github.com/rustdesk/rustdesk-server/issues/24
@@ -1572,17 +1563,12 @@ impl RendezvousServer {
             }
             Some("always-use-relay" | "aur") => {
                 if let Some(rs) = fds.next() {
-                    if rs.to_uppercase() == "Y" {
-                        ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);
-                    } else {
-                        ALWAYS_USE_RELAY.store(false, Ordering::SeqCst);
-                    }
-                    self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
+                    self.routes.set_relay_only(rs.eq_ignore_ascii_case("Y"));
                 } else {
                     let _ = writeln!(
                         res,
                         "ALWAYS_USE_RELAY: {:?}",
-                        ALWAYS_USE_RELAY.load(Ordering::SeqCst)
+                        self.routes.relay_only()
                     );
                 }
             }
@@ -1863,7 +1849,7 @@ impl RendezvousServer {
 
     // the same rule handle_punch_hole_request uses to force a relay
     fn relay_forced(&self, a: SocketAddr, b: SocketAddr) -> bool {
-        ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (self.is_lan(a) ^ self.is_lan(b))
+        self.routes.relay_only() || (self.is_lan(a) ^ self.is_lan(b))
     }
 
     #[inline]

@@ -674,3 +674,58 @@ async fn over_budget_candidates_keep_the_connection() {
     assert!(!ctl.closed_within(500).await);
     assert!(!ice_conn.closed_within(100).await);
 }
+
+#[tokio::test]
+async fn live_relay_mode_revokes_pending_direct_paths() {
+    use hbb_common::tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hbbs = Hbbs::start(&[], &[]).await;
+    let peer = Peer::register(&hbbs, "peer01").await;
+    let mut ctl = Tcp::connect(&hbbs, CONTROLLER_IP, Kx::V1).await;
+    let mut req = punch_hole_request("peer01", &hbbs.key);
+    req.webrtc_sdp_offer = offer();
+    req.socket_addr_v6 = mangle("[2001:db8::1]:40001".parse().unwrap());
+    req.udp_port = 40000;
+    ctl.send(&msg(|m| m.set_punch_hole_request(req.clone()))).await;
+    let ph = peer.expect(3000, pick_punch_hole).await.unwrap();
+    assert_eq!(ph.udp_port, 40000);
+    assert_eq!(ph.socket_addr_v6, req.socket_addr_v6);
+    assert_eq!(ph.webrtc_sdp_offer, offer());
+    let mut ice_conn = ice_connection(&hbbs).await;
+    for command in ["aur Y", "aur N"] {
+        let mut console = tokio::net::TcpStream::connect(hbbs.nat_addr()).await.unwrap();
+        console.write_all(command.as_bytes()).await.unwrap();
+        hbb_common::timeout(3000, console.read_to_end(&mut Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        if command == "aur Y" {
+            ctl.send(&msg(|m| m.set_punch_hole_request(req.clone()))).await;
+            let forced = peer.expect(3000, pick_punch_hole).await.unwrap();
+            assert_eq!(forced.nat_type.enum_value(), Ok(NatType::SYMMETRIC));
+            assert!(forced.webrtc_sdp_offer.is_empty());
+            assert!(forced.socket_addr_v6.is_empty());
+            assert_eq!(forced.udp_port, 0);
+        }
+        send_ice_from_controller(&mut ctl, "peer01", FP, CANDIDATE).await;
+        send_ice_from_peer(&mut ice_conn, &ph.socket_addr, FP, CANDIDATE).await;
+        assert!(peer.expect(300, pick_ice).await.is_none());
+        assert_idle(&mut ctl.conn, 300).await;
+    }
+    let reply = msg(|m| {
+        m.set_punch_hole_sent(PunchHoleSent {
+            id: "peer01".to_owned(),
+            socket_addr: ph.socket_addr,
+            socket_addr_v6: mangle("[2001:db8::2]:40002".parse().unwrap()),
+            webrtc_sdp_answer: answer(),
+            ..Default::default()
+        })
+    });
+    peer.send(&reply).await;
+    assert_idle(&mut ctl.conn, 300).await;
+    let mut tcp = Tcp::connect(&hbbs, PEER_IP, Kx::V1).await;
+    tcp.send(&reply).await;
+    let res = ctl.expect(3000, pick_punch_hole_response).await.unwrap();
+    assert!(res.socket_addr_v6.is_empty());
+    assert!(res.webrtc_sdp_answer.is_empty());
+}
