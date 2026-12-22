@@ -34,6 +34,7 @@ pub(crate) struct PeerInfo {
 
 pub(crate) struct Peer {
     pub(crate) socket_addr: SocketAddr,
+    pub(crate) ws_registered: bool,
     pub(crate) last_reg_time: Instant,
     pub(crate) guid: Vec<u8>,
     pub(crate) uuid: Bytes,
@@ -48,6 +49,7 @@ impl Default for Peer {
     fn default() -> Self {
         Self {
             socket_addr: "0.0.0.0:0".parse().unwrap(),
+            ws_registered: false,
             last_reg_time: get_expired_time(),
             guid: Vec::new(),
             uuid: Bytes::new(),
@@ -101,11 +103,13 @@ impl PeerMap {
         uuid: Bytes,
         pk: Bytes,
         ip: String,
+        ws_registered: bool,
     ) -> register_pk_response::Result {
         log::info!("update_pk {} {:?} {:?} {:?}", id, addr, uuid, pk);
         let (info_str, guid) = {
             let mut w = peer.write().await;
             w.socket_addr = addr;
+            w.ws_registered = ws_registered;
             w.uuid = uuid.clone();
             w.pk = pk.clone();
             w.last_reg_time = Instant::now();
