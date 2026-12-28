@@ -94,6 +94,8 @@ fn relay_request_for_peer(request: RequestRelay, addr: SocketAddr) -> RequestRel
     }
 }
 
+// The most an IPv4 datagram carries; the UDP socket serves IPv4 peers too.
+const MAX_UDP_PAYLOAD: u64 = 65_507;
 // An online query for about 5000 ids is the largest message a client sends here.
 const DEFAULT_MAX_MESSAGE_KB: usize = 64;
 // A knob that can be turned to unbounded is not a bound.
@@ -339,7 +341,7 @@ impl RendezvousServer {
                 }
                 Some(data) = rx.recv() => {
                     match data {
-                        Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
+                        Data::Msg(msg, addr) => { allow_err!(forward_udp(socket, msg.as_ref(), addr).await); }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
                         Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
                     }
@@ -1494,6 +1496,18 @@ async fn create_udp_listener(
     Ok(s)
 }
 
+async fn forward_udp(
+    socket: &mut FramedSocket,
+    msg: &RendezvousMessage,
+    addr: SocketAddr,
+) -> ResultType<()> {
+    if msg.compute_size() > MAX_UDP_PAYLOAD {
+        log::debug!("dropped a forward too large for a datagram, to {addr:?}");
+        return Ok(());
+    }
+    socket.send(msg, addr).await
+}
+
 #[inline]
 async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType<TcpListener> {
     let s = listen_tcp(bind_addr, port as _).await?;
@@ -1504,6 +1518,35 @@ async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[hbb_common::tokio::test]
+    async fn forward_udp_skips_a_message_larger_than_a_datagram() {
+        let mut socket = FramedSocket::new("127.0.0.1:0").await.unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = peer.local_addr().unwrap();
+        let punch_hole = |len: usize| {
+            let mut msg = RendezvousMessage::new();
+            msg.set_punch_hole(PunchHole {
+                socket_addr: vec![0; len].into(),
+                ..Default::default()
+            });
+            msg
+        };
+        assert!(forward_udp(&mut socket, &punch_hole(70_000), addr)
+            .await
+            .is_ok());
+        let small = punch_hole(16);
+        forward_udp(&mut socket, &small, addr).await.unwrap();
+        let mut buf = [0; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            RendezvousMessage::parse_from_bytes(&buf[..n]).unwrap(),
+            small
+        );
+    }
 
     #[test]
     fn max_message_kb_falls_back_to_default_and_is_capped() {
