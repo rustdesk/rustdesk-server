@@ -3,6 +3,7 @@ use hbb_common::{
     allow_err, anyhow::{Context, Result}, get_version_number, log, tokio, ResultType
 };
 use ini::Ini;
+use ipnetwork::IpNetwork;
 use sodiumoxide::crypto::sign;
 use std::{
     fs,
@@ -10,8 +11,10 @@ use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    time::{Instant, SystemTime},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
 };
+use tungstenite::http::{HeaderMap, HeaderName};
 
 pub fn parse_bind_address(value: &str) -> Result<Option<IpAddr>> {
     let value = value.trim();
@@ -23,6 +26,152 @@ pub fn parse_bind_address(value: &str) -> Result<Option<IpAddr>> {
             .with_context(|| format!("Invalid bind address: {value}"))
             .map(Some)
     }
+}
+
+const LOCAL_PROXY_CIDRS: &[&str] = &[
+    "127.0.0.0/8",
+    "::1/128",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "fc00::/7",
+    "fe80::/10",
+];
+const DEFAULT_IP_HEADERS: &[&str] = &["X-Real-IP", "X-Forwarded-For"];
+const IGNORED_HEADER_WARN_INTERVAL: Duration = Duration::from_secs(3600);
+static CLIENT_IP_CONFIG: OnceLock<ClientIpConfig> = OnceLock::new();
+
+/// Where the client IP of a WebSocket connection comes from.
+struct ClientIpConfig {
+    /// The first one present is read.
+    headers: Vec<HeaderName>,
+    proxies: Vec<IpNetwork>,
+}
+
+impl ClientIpConfig {
+    fn parse(header: &str, proxies: &str) -> Result<Self> {
+        let mut config = Self {
+            headers: Vec::new(),
+            proxies: Vec::new(),
+        };
+        let names = match header {
+            "" => DEFAULT_IP_HEADERS,
+            _ if header.eq_ignore_ascii_case("none") => &[],
+            _ => &[header],
+        };
+        for name in names {
+            config
+                .headers
+                .push(name.parse().with_context(|| format!("Invalid IP_HEADER `{name}`"))?);
+        }
+        let proxies = if proxies.trim().is_empty() {
+            "local"
+        } else {
+            proxies
+        };
+        for entry in proxies.split(',').map(str::trim) {
+            let cidrs = if entry.eq_ignore_ascii_case("local") {
+                LOCAL_PROXY_CIDRS
+            } else {
+                &[entry]
+            };
+            for cidr in cidrs {
+                config.proxies.push(parse_cidr(cidr).with_context(|| {
+                    format!("Invalid TRUSTED_PROXY_CIDRS entry `{entry}`, expected an IP or CIDR range")
+                })?);
+            }
+        }
+        Ok(config)
+    }
+
+    /// The header counts only when the socket peer is a trusted proxy, because anyone else could
+    /// put an arbitrary IP in it.
+    fn client_addr(&self, addr: SocketAddr, headers: &HeaderMap) -> SocketAddr {
+        let Some(name) = self.headers.iter().find(|x| headers.contains_key(*x)) else {
+            return addr;
+        };
+        if !self.is_trusted(addr.ip()) {
+            warn_ignored_header(name, addr);
+            return addr;
+        }
+        // In a list each proxy appends the address it got the request from, so the client is the
+        // rightmost address that is not a trusted proxy, or the leftmost one when they all are.
+        let mut client = addr;
+        for value in headers.get_all(name).iter().rev() {
+            // Bytes, because `to_str` refuses the whole value when a client puts non-ASCII in it.
+            for entry in value.as_bytes().rsplit(|x| *x == b',') {
+                let entry = std::str::from_utf8(entry).unwrap_or_default().trim();
+                // Some load balancers append the client's port too.
+                let Ok(ip) = entry
+                    .parse()
+                    .or_else(|_| entry.parse::<SocketAddr>().map(|x| x.ip()))
+                else {
+                    return client;
+                };
+                // Not `set_ip`, which would keep the scope id of a link-local proxy.
+                client = SocketAddr::new(ip, addr.port());
+                if !self.is_trusted(ip) {
+                    return client;
+                }
+            }
+        }
+        client
+    }
+
+    fn is_trusted(&self, ip: IpAddr) -> bool {
+        self.proxies.iter().any(|x| x.contains(ip.to_canonical()))
+    }
+}
+
+/// Peers are compared in IPv4 form when they have one, so an IPv4-mapped entry is turned into it.
+fn parse_cidr(value: &str) -> Result<IpNetwork> {
+    let cidr = value.parse()?;
+    if let IpNetwork::V6(v6) = cidr {
+        if let (Some(ip), Some(prefix)) = (v6.ip().to_ipv4_mapped(), v6.prefix().checked_sub(96)) {
+            return Ok(IpNetwork::new(ip.into(), prefix)?);
+        }
+    }
+    Ok(cidr)
+}
+
+/// Reads `IP_HEADER` and `TRUSTED_PROXY_CIDRS`. An invalid value is an error, so that a typo does
+/// not go unnoticed.
+pub fn init_client_ip_config() -> Result<()> {
+    let config = ClientIpConfig::parse(
+        get_arg("IP_HEADER").trim(),
+        &get_arg("TRUSTED_PROXY_CIDRS"),
+    )?;
+    log::info!("IP_HEADER={:?}", config.headers);
+    let proxies: Vec<_> = config.proxies.iter().map(ToString::to_string).collect();
+    log::info!("TRUSTED_PROXY_CIDRS={}", proxies.join(","));
+    CLIENT_IP_CONFIG.set(config).ok();
+    Ok(())
+}
+
+/// Client address of a WebSocket handshake.
+/// https://github.com/rustdesk/rustdesk-server/issues/634
+pub fn websocket_client_addr(addr: SocketAddr, headers: &HeaderMap) -> SocketAddr {
+    CLIENT_IP_CONFIG
+        .get()
+        .map_or(addr, |config| config.client_addr(addr, headers))
+}
+
+/// The port may be public, so this must not log once per connection.
+fn warn_ignored_header(name: &HeaderName, addr: SocketAddr) {
+    static LAST_WARNED: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST_WARNED.lock().unwrap();
+        if last.map_or(false, |x| x.elapsed() < IGNORED_HEADER_WARN_INTERVAL) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    log::warn!(
+        "Ignored the {name} header sent from {}, which is not a trusted proxy. If this is your reverse proxy, add it to TRUSTED_PROXY_CIDRS, or all clients behind it show up with its IP.",
+        hbb_common::try_into_v4(addr).ip()
+    );
 }
 
 pub async fn listen_tcp(
@@ -456,6 +605,87 @@ async fn check_software_update_() -> hbb_common::ResultType<()> {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn client_ip(
+        (header, proxies): (&str, &str),
+        peer: &str,
+        headers: &[(&'static str, &str)],
+    ) -> String {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append(*name, value.as_bytes().try_into().unwrap());
+        }
+        let peer = SocketAddr::new(peer.parse().unwrap(), 5000);
+        let addr = ClientIpConfig::parse(header, proxies).unwrap().client_addr(peer, &map);
+        assert_eq!(addr.port(), 5000);
+        addr.ip().to_string()
+    }
+
+    #[test]
+    fn client_ip_header_counts_only_from_a_trusted_proxy() {
+        let default = ("", "");
+        let real_ip = [("X-Real-IP", "198.51.100.7")];
+        for proxy in ["127.0.0.1", "::1", "::ffff:172.18.0.1", "192.168.1.2", "100.100.1.2", "fe80::1"] {
+            assert_eq!(client_ip(default, proxy, &real_ip), "198.51.100.7");
+        }
+        // Public, 6to4, Teredo and local-use NAT64 peers can be anyone.
+        for peer in ["203.0.113.9", "2002:cb00:7109::1", "2001:0:1::1", "64:ff9b:1::1"] {
+            assert_eq!(client_ip(default, peer, &real_ip), peer);
+        }
+        for listed in ["local,203.0.113.0/24", "203.0.113.9", "::ffff:203.0.113.9", "::ffff:203.0.113.0/120"] {
+            assert_eq!(client_ip(("", listed), "::ffff:203.0.113.9", &real_ip), "198.51.100.7");
+        }
+        // A client in the same LAN as the proxy.
+        assert_eq!(client_ip(default, "127.0.0.1", &[("X-Real-IP", "192.168.1.5")]), "192.168.1.5");
+        assert_eq!(client_ip(default, "127.0.0.1", &[("X-Real-IP", "bad")]), "127.0.0.1");
+        assert_eq!(client_ip(default, "127.0.0.1", &[]), "127.0.0.1");
+    }
+
+    #[test]
+    fn a_forwarded_list_is_read_from_the_right() {
+        let client = |values: &[&str]| {
+            let headers: Vec<_> = values.iter().map(|x| ("X-Forwarded-For", *x)).collect();
+            client_ip(("", "local"), "127.0.0.1", &headers)
+        };
+        assert_eq!(client(&["198.51.100.7"]), "198.51.100.7");
+        // What the client sent itself stays left of the address its proxy appended.
+        assert_eq!(client(&["1.2.3.4, 198.51.100.7"]), "198.51.100.7");
+        assert_eq!(client(&["1.2.3.4, 198.51.100.7, 10.0.0.2"]), "198.51.100.7");
+        assert_eq!(client(&["1.2.3.4", "198.51.100.7", "10.0.0.2"]), "198.51.100.7");
+        assert_eq!(client(&["junk\u{e9}, 198.51.100.7:1234"]), "198.51.100.7");
+        assert_eq!(client(&["1.2.3.4, [2001:db8::7]:1234"]), "2001:db8::7");
+        assert_eq!(client(&["192.168.1.5, 10.0.0.2"]), "192.168.1.5");
+        assert_eq!(client(&["198.51.100.7, junk"]), "127.0.0.1");
+        assert_eq!(client(&[""]), "127.0.0.1");
+    }
+
+    #[test]
+    fn the_scope_of_a_link_local_proxy_is_not_kept() {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Real-IP", "2001:db8::7".parse().unwrap());
+        let proxy = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 5000, 0, 3);
+        let addr = ClientIpConfig::parse("", "").unwrap().client_addr(proxy.into(), &headers);
+        assert_eq!(addr, "[2001:db8::7]:5000".parse().unwrap());
+    }
+
+    #[test]
+    fn ip_header_selects_the_only_header_read() {
+        let headers = [("X-Real-IP", "1.2.3.4"), ("X-Forwarded-For", "198.51.100.7")];
+        let client = |header| client_ip((header, "local"), "127.0.0.1", &headers);
+        assert_eq!(client(""), "1.2.3.4");
+        assert_eq!(client("x-forwarded-for"), "198.51.100.7");
+        assert_eq!(client("CF-Connecting-IP"), "127.0.0.1");
+        assert_eq!(client("none"), "127.0.0.1");
+    }
+
+    #[test]
+    fn invalid_client_ip_settings_are_errors() {
+        assert!(ClientIpConfig::parse("", "local, 203.0.113.7").is_ok());
+        assert!(ClientIpConfig::parse("X-Real-IP, X-Forwarded-For", "local").is_err());
+        for proxies in ["proxy.example.com", "local,10.0.0.0/33", ",", "local,,203.0.113.7"] {
+            assert!(ClientIpConfig::parse("", proxies).is_err());
+        }
+    }
 
     #[test]
     fn argument_names_ignore_case_and_separator() {

@@ -62,6 +62,7 @@ pub async fn start_with_bind(
     key: &str,
 ) -> ResultType<()> {
     let key = get_server_sk(key)?;
+    crate::common::init_client_ip_config()?;
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
@@ -421,10 +422,7 @@ async fn handle_connection(
         });
         return;
     }
-    let ip = ip.to_string();
-    let reported = addr.ip().to_string();
-    let listed = |list: &HashSet<String>| list.contains(&ip) || list.contains(&reported);
-    if listed(&*BLOCKLIST.read().await) {
+    if is_blocked(addr).await {
         log::info!("{} blocked", ip);
         return;
     }
@@ -433,6 +431,22 @@ async fn handle_connection(
     tokio::spawn(async move {
         allow_err!(make_pair(stream, addr, &key, limiter, ws).await);
     });
+}
+
+/// The dual-stack listener reports an IPv4 client as ::ffff:a.b.c.d, a proxy as a.b.c.d; the lists
+/// may hold either form.
+fn list_forms(addr: SocketAddr) -> [String; 2] {
+    let ip = hbb_common::try_into_v4(addr).ip();
+    let mapped = match ip {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped().into(),
+        IpAddr::V6(_) => ip,
+    };
+    [ip.to_string(), mapped.to_string()]
+}
+
+async fn is_blocked(addr: SocketAddr) -> bool {
+    let list = BLOCKLIST.read().await;
+    list_forms(addr).iter().any(|x| list.contains(x))
 }
 
 /// Prepares a TCP or WebSocket relay stream and begins pairing.
@@ -446,25 +460,7 @@ async fn make_pair(
     if ws {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
         let callback = |req: &Request, response: Response| {
-            let headers = req.headers();
-            // X-Real-IP / X-Forwarded-For are trusted as-is so that the real
-            // client IP is preserved when the WebSocket port runs behind a
-            // reverse proxy (WSS). They are NOT validated: anyone who can reach
-            // this port directly can spoof an arbitrary IP, bypassing IP-based
-            // rate limiting / blocking and corrupting logged IPs. Do not expose
-            // the WebSocket port directly to untrusted networks; only the
-            // reverse proxy, which overwrites these headers, should be able to
-            // connect to it.
-            // https://github.com/rustdesk/rustdesk-server/issues/634
-            let real_ip = headers
-                .get("X-Real-IP")
-                .or_else(|| headers.get("X-Forwarded-For"))
-                .and_then(|header_value| header_value.to_str().ok());
-            if let Some(ip) = real_ip {
-                if let Ok(ip) = ip.parse() {
-                    addr = SocketAddr::new(ip, addr.port());
-                }
-            }
+            addr = crate::common::websocket_client_addr(addr, req.headers());
             Ok(response)
         };
         // The message bound is set in make_pair_, once the handshake is done.
@@ -476,6 +472,11 @@ async fn make_pair(
             tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
         )
         .await??;
+        // Behind a proxy, the check in `handle_connection` saw the IP of the proxy.
+        if is_blocked(addr).await {
+            log::info!("{} blocked", hbb_common::try_into_v4(addr).ip());
+            return Ok(());
+        }
         make_pair_(ws_stream, addr, key, limiter).await;
     } else {
         make_pair_(FramedStream::from(stream, addr), addr, key, limiter).await;
@@ -547,9 +548,8 @@ async fn relay(
     id: String,
 ) -> ResultType<()> {
     let ip = addr.ip().to_string();
-    // The dual-stack listener reports an IPv4 client as ::ffff:a.b.c.d; lists may hold either form.
-    let unmapped = hbb_common::try_into_v4(addr).ip().to_string();
-    let listed = |list: &HashSet<String>| list.contains(&ip) || list.contains(&unmapped);
+    let forms = list_forms(addr);
+    let listed = |list: &HashSet<String>| forms.iter().any(|x| list.contains(x));
     let mut tm = std::time::Instant::now();
     let mut elapsed = 0;
     let mut total = 0;
@@ -706,6 +706,7 @@ mod tests {
         for (entry, client, cut_off) in [
             ("192.0.2.55", "[::ffff:192.0.2.55]:1", true),
             ("::ffff:192.0.2.55", "[::ffff:192.0.2.55]:1", true),
+            ("::ffff:192.0.2.55", "192.0.2.55:1", true),
             ("192.0.2.55", "[::ffff:192.0.2.56]:1", false),
         ] {
             BLOCKLIST.write().await.insert(entry.to_owned());
@@ -755,6 +756,38 @@ mod tests {
             let read = timeout(1_000, client.read(&mut [0; 1])).await;
             assert!(
                 matches!((refused, &read), (true, Ok(Ok(0))) | (false, Err(_))),
+                "blocklist entry {entry}: {read:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocklisted_client_behind_a_proxy_is_refused_before_pairing() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        crate::common::init_client_ip_config().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (entry, refused) in [
+            ("192.0.2.59", true),
+            ("::ffff:192.0.2.59", true),
+            ("192.0.2.60", false),
+        ] {
+            BLOCKLIST.write().await.insert(entry.to_owned());
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, addr) = listener.accept().await.unwrap();
+            handle_connection(stream, addr, &Limiter::new(1_000_000.), "", true).await;
+            let mut request = "ws://127.0.0.1/".into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert("X-Real-IP", "192.0.2.59".parse().unwrap());
+            let (mut client, _) = tokio_tungstenite::client_async(request, client)
+                .await
+                .unwrap();
+            let read = timeout(1_000, client.next()).await;
+            BLOCKLIST.write().await.remove(entry);
+            assert!(
+                matches!((refused, &read), (true, Ok(None | Some(Err(_)))) | (false, Err(_))),
                 "blocklist entry {entry}: {read:?}"
             );
         }
