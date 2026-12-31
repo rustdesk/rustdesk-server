@@ -22,6 +22,8 @@ pub(crate) struct Reply<'a, 's> {
     socket: &'a mut Socket<'s>,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     source: Option<pktinfo::Source>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    output: &'a mut [u8],
 }
 
 impl<'s> UdpListener<'s> {
@@ -29,9 +31,13 @@ impl<'s> UdpListener<'s> {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if matches!(socket.local_addr(), Some(SocketAddr::V6(a)) if a.ip().is_unspecified()) {
             if let FramedSocket::Direct(f) = socket {
+                // This listener reads from the socket directly. Reuse the
+                // 64 KiB already reserved by UdpFramed for the same purpose.
+                let mut buf = std::mem::take(f.read_buffer_mut());
+                buf.resize(64 * 1024, 0);
                 return Self {
                     socket: Socket::Wildcard(pktinfo::Wildcard::new(f.get_ref())),
-                    buf: BytesMut::zeroed(65536),
+                    buf,
                 };
             }
         }
@@ -56,18 +62,22 @@ impl<'s> UdpListener<'s> {
                         socket: &mut self.socket,
                         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                         source: None,
+                        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                        output: &mut [],
                     },
                 ))
             }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Socket::Wildcard(udp) => {
                 let (n, peer, source) = udp.recv(&mut self.buf).await?;
+                let (request, output) = self.buf.split_at_mut(n);
                 Ok((
-                    &self.buf[..n],
+                    request,
                     Reply {
                         peer,
                         socket: &mut self.socket,
                         source,
+                        output,
                     },
                 ))
             }
@@ -80,6 +90,8 @@ impl<'s> UdpListener<'s> {
             socket: &mut self.socket,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             source: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            output: &mut self.buf,
         }
         .send(msg)
         .await
@@ -91,13 +103,34 @@ impl Reply<'_, '_> {
         self.peer
     }
 
+    // Use the unused tail of the datagram buffer. A large request may
+    // leave too little room for its reply, so keep the normal fallback.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn encode<'a>(
+        msg: &RendezvousMessage,
+        output: &'a mut [u8],
+    ) -> ResultType<std::borrow::Cow<'a, [u8]>> {
+        use hbb_common::protobuf::{CodedOutputStream, Message};
+        use std::borrow::Cow;
+
+        if msg.compute_size() > output.len() as u64 {
+            return Ok(Cow::Owned(msg.write_to_bytes()?));
+        }
+        msg.check_initialized()?;
+        let written = {
+            let mut stream = CodedOutputStream::bytes(output);
+            msg.write_to_with_cached_sizes(&mut stream)?;
+            stream.total_bytes_written() as usize
+        };
+        Ok(Cow::Borrowed(&output[..written]))
+    }
+
     pub async fn send(&mut self, msg: &RendezvousMessage) -> ResultType<()> {
         match self.socket {
             Socket::Framed(socket) => socket.send(msg, self.peer).await,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Socket::Wildcard(udp) => {
-                use hbb_common::protobuf::Message;
-                let bytes = msg.write_to_bytes()?;
+                let bytes = Self::encode(msg, self.output)?;
                 udp.send(&bytes, self.peer, self.source.as_ref()).await?;
                 Ok(())
             }
@@ -108,20 +141,70 @@ impl Reply<'_, '_> {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod pktinfo {
     use hbb_common::{
+        bytes::Buf,
         log,
         tokio::{io::Interest, net::UdpSocket},
     };
-    use socket2_plus::{cmsg_space, MsgHdr, MsgHdrInit, PktInfoV6, SockAddr, SockRef};
+    use socket2_plus::{
+        cmsg_space, CMsgLevel, CMsgType, MsgHdr, MsgHdrInit, PktInfoV6, SockAddr, SockRef,
+        CMSG_LEVEL_IPPROTO_IPV6, CMSG_TYPE_IPV6_PKTINFO,
+    };
     use std::{
         io::{self, IoSlice, IoSliceMut},
+        mem::size_of,
         net::{Ipv6Addr, SocketAddr},
     };
 
     // IPV6_PKTINFO uses the same in6_pktinfo for receive and send. Keep only
     // a single validated kernel control message, including its interface index.
     const SPACE: usize = cmsg_space(PktInfoV6::size());
+    const HEADER: usize = cmsg_space(0);
+    // cmsghdr contains a native length followed by two C ints. The length
+    // field is 32 bits on Darwin, including on 64-bit targets.
+    const LEN_BYTES: usize = HEADER - size_of::<CMsgLevel>() - size_of::<CMsgType>();
+    const _: () = assert!(matches!(LEN_BYTES, 4 | 8) && HEADER + 16 <= SPACE);
+
     #[repr(align(8))]
     pub(super) struct Source([u8; SPACE]);
+
+    impl Source {
+        fn is_unicast_v6(&self) -> bool {
+            // Only IPV6_PKTINFO is enabled and the buffer fits just one
+            // complete message. Validate it in place without allocating a Vec.
+            let mut data = self.0.as_slice();
+            if data.get_uint_ne(LEN_BYTES) != (HEADER + PktInfoV6::size()) as u64
+                || data.get_i32_ne() != CMSG_LEVEL_IPPROTO_IPV6
+                || data.get_i32_ne() != CMSG_TYPE_IPV6_PKTINFO
+            {
+                return false;
+            }
+            // in6_pktinfo starts with the destination in network byte order.
+            let ip = Ipv6Addr::from(data.get_u128());
+            !ip.is_unspecified() && !ip.is_multicast() && ip.to_ipv4_mapped().is_none()
+        }
+    }
+
+    #[test]
+    fn accept_only_complete_unicast_packet_info() {
+        use hbb_common::bytes::BufMut;
+
+        let mut source = Source([0; SPACE]);
+        assert!(!source.is_unicast_v6());
+        let mut header = &mut source.0[..HEADER];
+        header.put_uint_ne((HEADER + PktInfoV6::size()) as u64, LEN_BYTES);
+        header.put_i32_ne(CMSG_LEVEL_IPPROTO_IPV6);
+        header.put_i32_ne(CMSG_TYPE_IPV6_PKTINFO);
+        for ip in ["::", "ff02::1", "::ffff:192.0.2.1", "2001:db8::1"] {
+            source.0[HEADER..HEADER + 16]
+                .copy_from_slice(&ip.parse::<Ipv6Addr>().unwrap().octets());
+            assert_eq!(source.is_unicast_v6(), ip == "2001:db8::1");
+        }
+        for index in [0, LEN_BYTES, HEADER - 1] {
+            source.0[index] ^= 1;
+            assert!(!source.is_unicast_v6());
+            source.0[index] ^= 1;
+        }
+    }
 
     pub(super) struct Wildcard<'s> {
         udp: &'s UdpSocket,
@@ -182,13 +265,7 @@ mod pktinfo {
             if !matches!(peer, SocketAddr::V6(a) if a.ip().to_ipv4_mapped().is_none()) {
                 return Ok((n, peer, None));
             }
-            let dst = match hdr.cmsg_hdr_vec().as_slice() {
-                [cmsg] => cmsg.as_recvpktinfo_v6().map(|info| info.addr_dst),
-                _ => None,
-            };
-            let valid = matches!(dst, Some(ip) if !ip.is_unspecified()
-                && !ip.is_multicast() && ip.to_ipv4_mapped().is_none());
-            Ok((n, peer, valid.then_some(control)))
+            Ok((n, peer, control.is_unicast_v6().then_some(control)))
         }
 
         pub(super) async fn send(
@@ -264,14 +341,36 @@ mod tests {
         assert_eq!(data, b"request");
         assert_eq!(reply.source.is_some(), info);
         let mut message = RendezvousMessage::new();
-        message.set_register_peer_response(RegisterPeerResponse::default());
-        // A RegisterPeer can also trigger a second reply (ConfigUpdate).
-        for _ in 0..2 {
+        // A single request can trigger two replies. Make the second shorter
+        // to catch any bytes left over from the first one.
+        for request_pk in [true, false] {
+            message.set_register_peer_response(RegisterPeerResponse {
+                request_pk,
+                ..Default::default()
+            });
             reply.send(&message).await.unwrap();
+            assert_eq!(data, b"request");
             let mut buf = [0; 64];
             let (n, src) = client.recv_from(&mut buf).await.unwrap();
             assert_eq!(src, target);
             assert_eq!(&buf[..n], message.write_to_bytes().unwrap());
+        }
+    }
+
+    #[test]
+    fn reply_uses_only_the_available_space() {
+        use std::borrow::Cow;
+        let mut msg = RendezvousMessage::new();
+        msg.set_register_peer_response(RegisterPeerResponse {
+            request_pk: true,
+            ..Default::default()
+        });
+        let expected = msg.write_to_bytes().unwrap();
+        let mut scratch = [0xa5; 32];
+        for len in [0, expected.len() - 1, expected.len(), scratch.len()] {
+            let bytes = Reply::encode(&msg, &mut scratch[..len]).unwrap();
+            assert_eq!(bytes.as_ref(), expected);
+            assert_eq!(matches!(bytes, Cow::Borrowed(_)), len >= expected.len());
         }
     }
 
@@ -283,9 +382,13 @@ mod tests {
         udp.bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
             .unwrap();
         let udp = UdpSocket::from_std(udp.into()).unwrap();
-        let mut socket = FramedSocket::Direct(UdpFramed::new(udp, BytesCodec::new()));
+        let framed = UdpFramed::new(udp, BytesCodec::new());
+        let reserved = framed.read_buffer().as_ptr();
+        let mut socket = FramedSocket::Direct(framed);
         let port = socket.local_addr().unwrap().port();
         let mut receiver = UdpListener::new(&mut socket);
+        assert_eq!(receiver.buf.as_ptr(), reserved);
+        assert_eq!(receiver.buf.len(), 64 * 1024);
         timeout(Duration::from_secs(3), async {
             let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
             let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
