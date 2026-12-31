@@ -1,5 +1,6 @@
 use crate::common::*;
 use crate::peer::*;
+use crate::udp_reply::{Reply, UdpListener};
 use hbb_common::{
     allow_err, bail,
     bytes::{Bytes, BytesMut},
@@ -329,6 +330,7 @@ impl RendezvousServer {
         key: &str,
     ) -> LoopFailure {
         let mut timer_check_relay = interval(Duration::from_millis(CHECK_RELAY_TIMEOUT));
+        let mut udp = UdpListener::new(socket);
         loop {
             tokio::select! {
                 _ = timer_check_relay.tick() => {
@@ -342,26 +344,19 @@ impl RendezvousServer {
                 }
                 Some(data) = rx.recv() => {
                     match data {
-                        Data::Msg(msg, addr) => { allow_err!(forward_udp(socket, msg.as_ref(), addr).await); }
+                        Data::Msg(msg, addr) => { allow_err!(forward_udp(&mut udp, msg.as_ref(), addr).await); }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
                         Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
                     }
                 }
-                res = socket.next() => {
-                    match res {
-                        Some(Ok((bytes, addr))) => {
-                            if let Err(err) = self.handle_udp(&bytes, addr.into(), socket, key).await {
-                                log::error!("udp failure: {}", err);
-                                return LoopFailure::UdpSocket;
-                            }
-                        }
-                        Some(Err(err)) => {
-                            log::error!("udp failure: {}", err);
-                            return LoopFailure::UdpSocket;
-                        }
-                        None => {
-                            // unreachable!() ?
-                        }
+                res = udp.recv() => {
+                    let result = match res {
+                        Ok((bytes, mut reply)) => self.handle_udp(bytes, &mut reply).await,
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = result {
+                        log::error!("udp failure: {}", err);
+                        return LoopFailure::UdpSocket;
                     }
                 }
                 res = listener2.accept() => {
@@ -417,20 +412,15 @@ impl RendezvousServer {
     }
 
     #[inline]
-    async fn handle_udp(
-        &mut self,
-        bytes: &BytesMut,
-        addr: SocketAddr,
-        socket: &mut FramedSocket,
-        key: &str,
-    ) -> ResultType<()> {
+    async fn handle_udp(&mut self, bytes: &[u8], reply: &mut Reply<'_, '_>) -> ResultType<()> {
+        let addr = reply.peer();
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
                     // B registered
                     if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
                         log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
-                        self.update_addr(rp.id, addr, socket).await?;
+                        self.update_addr(rp.id, reply).await?;
                         if self.inner.serial > rp.serial {
                             let mut msg_out = RendezvousMessage::new();
                             msg_out.set_configure_update(ConfigUpdate {
@@ -438,7 +428,7 @@ impl RendezvousServer {
                                 rendezvous_servers: (*self.rendezvous_servers).clone(),
                                 ..Default::default()
                             });
-                            socket.send(&msg_out, addr).await?;
+                            reply.send(&msg_out).await?;
                         }
                     }
                 }
@@ -449,9 +439,9 @@ impl RendezvousServer {
                     let id = rk.id;
                     let ip = addr.ip().to_string();
                     if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
-                        return send_rk_res(socket, addr, UUID_MISMATCH).await;
+                        return send_rk_res(reply, UUID_MISMATCH).await;
                     } else if !self.check_ip_blocker(&ip, &id).await {
-                        return send_rk_res(socket, addr, TOO_FREQUENT).await;
+                        return send_rk_res(reply, TOO_FREQUENT).await;
                     }
                     let peer = self.pm.get_or(&id).await;
                     let (changed, ip_changed) = {
@@ -470,7 +460,7 @@ impl RendezvousServer {
                                         peer.pk,
                                     );
                                     drop(peer);
-                                    return send_rk_res(socket, addr, UUID_MISMATCH).await;
+                                    return send_rk_res(reply, UUID_MISMATCH).await;
                                 }
                             } else {
                                 log::warn!(
@@ -480,7 +470,7 @@ impl RendezvousServer {
                                     peer.uuid
                                 );
                                 drop(peer);
-                                return send_rk_res(socket, addr, UUID_MISMATCH).await;
+                                return send_rk_res(reply, UUID_MISMATCH).await;
                             }
                             let ip_changed = peer.info.ip != ip;
                             (
@@ -493,7 +483,7 @@ impl RendezvousServer {
                     if req_pk.1.elapsed().as_secs() > 6 {
                         req_pk.0 = 0;
                     } else if req_pk.0 > 2 {
-                        return send_rk_res(socket, addr, TOO_FREQUENT).await;
+                        return send_rk_res(reply, TOO_FREQUENT).await;
                     }
                     req_pk.0 += 1;
                     req_pk.1 = Instant::now();
@@ -525,7 +515,7 @@ impl RendezvousServer {
                         result: register_pk_response::Result::OK.into(),
                         ..Default::default()
                     });
-                    socket.send(&msg_out, addr).await?
+                    reply.send(&msg_out).await?
                 }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     // UDP PunchHoleRequest is intentionally unsupported.
@@ -565,7 +555,7 @@ impl RendezvousServer {
                             url: self.inner.software_url.clone(),
                             ..Default::default()
                         });
-                        socket.send(&msg_out, addr).await?;
+                        reply.send(&msg_out).await?;
                     }
                 }
                 _ => {}
@@ -677,12 +667,8 @@ impl RendezvousServer {
     }
 
     #[inline]
-    async fn update_addr(
-        &mut self,
-        id: String,
-        socket_addr: SocketAddr,
-        socket: &mut FramedSocket,
-    ) -> ResultType<()> {
+    async fn update_addr(&mut self, id: String, reply: &mut Reply<'_, '_>) -> ResultType<()> {
+        let socket_addr = reply.peer();
         let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
             let mut old = old.write().await;
             let ip = socket_addr.ip();
@@ -717,7 +703,7 @@ impl RendezvousServer {
             request_pk,
             ..Default::default()
         });
-        socket.send(&msg_out, socket_addr).await
+        reply.send(&msg_out).await
     }
 
     #[inline]
@@ -1447,8 +1433,7 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
 
 #[inline]
 async fn send_rk_res(
-    socket: &mut FramedSocket,
-    addr: SocketAddr,
+    reply: &mut Reply<'_, '_>,
     res: register_pk_response::Result,
 ) -> ResultType<()> {
     let mut msg_out = RendezvousMessage::new();
@@ -1456,7 +1441,7 @@ async fn send_rk_res(
         result: res.into(),
         ..Default::default()
     });
-    socket.send(&msg_out, addr).await
+    reply.send(&msg_out).await
 }
 
 async fn create_udp_listener(
@@ -1480,7 +1465,7 @@ async fn create_udp_listener(
 }
 
 async fn forward_udp(
-    socket: &mut FramedSocket,
+    socket: &mut UdpListener<'_>,
     msg: &RendezvousMessage,
     addr: SocketAddr,
 ) -> ResultType<()> {
@@ -1488,7 +1473,7 @@ async fn forward_udp(
         log::debug!("dropped a forward too large for a datagram, to {addr:?}");
         return Ok(());
     }
-    socket.send(msg, addr).await
+    socket.send_to(msg, addr).await
 }
 
 #[inline]
@@ -1505,6 +1490,7 @@ mod tests {
     #[hbb_common::tokio::test]
     async fn forward_udp_skips_a_message_larger_than_a_datagram() {
         let mut socket = FramedSocket::new("127.0.0.1:0").await.unwrap();
+        let mut socket = UdpListener::new(&mut socket);
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = peer.local_addr().unwrap();
         let punch_hole = |len: usize| {
