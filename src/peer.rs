@@ -1,5 +1,6 @@
 use crate::common::*;
 use crate::database;
+use crate::udp_reply::UdpEndpoint;
 use hbb_common::{
     bytes::Bytes,
     log,
@@ -8,7 +9,7 @@ use hbb_common::{
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
-use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
+use std::{collections::HashMap, collections::HashSet, sync::Arc, time::Instant};
 
 type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
 type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
@@ -33,7 +34,7 @@ pub(crate) struct PeerInfo {
 }
 
 pub(crate) struct Peer {
-    pub(crate) socket_addr: SocketAddr,
+    pub(crate) endpoint: UdpEndpoint,
     pub(crate) last_reg_time: Instant,
     pub(crate) guid: Vec<u8>,
     pub(crate) uuid: Bytes,
@@ -47,7 +48,7 @@ pub(crate) struct Peer {
 impl Default for Peer {
     fn default() -> Self {
         Self {
-            socket_addr: "0.0.0.0:0".parse().unwrap(),
+            endpoint: std::net::SocketAddr::from(([0; 4], 0)).into(),
             last_reg_time: get_expired_time(),
             guid: Vec::new(),
             uuid: Bytes::new(),
@@ -57,6 +58,13 @@ impl Default for Peer {
             // disabled: false,
             reg_pk: (0, get_expired_time()),
         }
+    }
+}
+
+impl Peer {
+    pub(crate) fn register(&mut self, endpoint: UdpEndpoint) {
+        self.endpoint = endpoint;
+        self.last_reg_time = Instant::now();
     }
 }
 
@@ -97,18 +105,17 @@ impl PeerMap {
         &mut self,
         id: String,
         peer: LockPeer,
-        addr: SocketAddr,
+        endpoint: UdpEndpoint,
         uuid: Bytes,
         pk: Bytes,
         ip: String,
     ) -> register_pk_response::Result {
-        log::info!("update_pk {} {:?} {:?} {:?}", id, addr, uuid, pk);
+        log::info!("update_pk {} {:?} {:?} {:?}", id, endpoint.addr, uuid, pk);
         let (info_str, guid) = {
             let mut w = peer.write().await;
-            w.socket_addr = addr;
+            w.register(endpoint);
             w.uuid = uuid.clone();
             w.pk = pk.clone();
-            w.last_reg_time = Instant::now();
             w.info.ip = ip;
             (
                 serde_json::to_string(&w.info).unwrap_or_default(),
