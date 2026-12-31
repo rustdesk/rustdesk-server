@@ -1713,6 +1713,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "socket2-plus",
  "sodiumoxide",
  "sqlx",
  "tempfile",
@@ -4060,6 +4061,16 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "socket2-plus"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e3a7ac407b5366fd4252dc1f6d9a0c8d98bdfd066d26e073d7498a9edfc7170"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
