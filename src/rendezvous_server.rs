@@ -424,6 +424,10 @@ impl RendezvousServer {
         socket: &mut FramedSocket,
         key: &str,
     ) -> ResultType<()> {
+        // No answer can go to port 0.
+        if addr.port() == 0 {
+            return Ok(());
+        }
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
@@ -1488,6 +1492,10 @@ async fn forward_udp(
         log::debug!("dropped a forward too large for a datagram, to {addr:?}");
         return Ok(());
     }
+    // A peer that has not registered since the start has no address yet.
+    if addr.port() == 0 {
+        return Ok(());
+    }
     socket.send(msg, addr).await
 }
 
@@ -1528,6 +1536,24 @@ mod tests {
         assert_eq!(
             RendezvousMessage::parse_from_bytes(&buf[..n]).unwrap(),
             small
+        );
+    }
+
+    #[hbb_common::tokio::test]
+    async fn forward_udp_skips_a_peer_that_has_no_address_yet() {
+        let mut socket = FramedSocket::new("127.0.0.1:0").await.unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut msg = RendezvousMessage::new();
+        msg.set_request_relay(Default::default());
+        let none = Peer::default().socket_addr;
+        assert!(forward_udp(&mut socket, &msg, none).await.is_ok());
+        let addr = peer.local_addr().unwrap();
+        forward_udp(&mut socket, &msg, addr).await.unwrap();
+        let mut buf = [0; 64];
+        let received = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buf)).await;
+        assert!(
+            matches!(received, Ok(Ok(_))),
+            "the next message still goes out"
         );
     }
 
