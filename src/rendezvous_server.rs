@@ -454,7 +454,9 @@ impl RendezvousServer {
                     let ip = addr.ip().to_string();
                     if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
                         return send_rk_res(socket, addr, UUID_MISMATCH).await;
-                    } else if !self.check_ip_blocker(&ip, &id).await {
+                    } else if !self.is_registered_as(&id, &rk.uuid, &rk.pk).await
+                        && !self.check_ip_blocker(&ip, &id).await
+                    {
                         return send_rk_res(socket, addr, TOO_FREQUENT).await;
                     }
                     let peer = self.pm.get_or(&id).await;
@@ -464,9 +466,9 @@ impl RendezvousServer {
                             (true, false)
                         } else {
                             if peer.uuid == rk.uuid {
-                                if peer.info.ip != ip && peer.pk != rk.pk {
+                                if !peer.pk.is_empty() && peer.pk != rk.pk {
                                     log::warn!(
-                                        "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
+                                        "Peer {} pk mismatch: {}/{:?} vs {}/{:?}",
                                         id,
                                         ip,
                                         rk.pk,
@@ -523,6 +525,10 @@ impl RendezvousServer {
                     }
                     if changed {
                         self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
+                    } else {
+                        let mut peer = peer.write().await;
+                        peer.socket_addr = addr;
+                        peer.last_reg_time = Instant::now();
                     }
                     let mut msg_out = RendezvousMessage::new();
                     msg_out.set_register_pk_response(RegisterPkResponse {
@@ -695,7 +701,9 @@ impl RendezvousServer {
             } else {
                 ip.to_string() != old.info.ip
             } && !ip.is_loopback();
-            let request_pk = old.pk.is_empty() || ip_change;
+            // A RegisterPeer only keeps the route where it is: at a new address the device
+            // registers its key again.
+            let request_pk = old.pk.is_empty() || old.socket_addr != socket_addr;
             if !request_pk {
                 old.socket_addr = socket_addr;
                 old.last_reg_time = Instant::now();
@@ -990,6 +998,18 @@ impl RendezvousServer {
             },
         ))?;
         Ok(())
+    }
+
+    /// Whether this is a known device with its key. All those behind one router register again when
+    /// it restarts, so they do not count as new registrations from there.
+    async fn is_registered_as(&self, id: &str, uuid: &Bytes, pk: &Bytes) -> bool {
+        match self.pm.get_in_memory(id).await {
+            Some(peer) => {
+                let peer = peer.read().await;
+                peer.uuid == uuid && peer.pk == pk
+            }
+            None => false,
+        }
     }
 
     async fn check_ip_blocker(&self, ip: &str, id: &str) -> bool {
@@ -1555,6 +1575,98 @@ mod tests {
             matches!(received, Ok(Ok(_))),
             "the next message still goes out"
         );
+    }
+
+    /// What the server answers to `msg` from `device`, and where it takes the device to be then.
+    async fn answer(
+        rs: &mut RendezvousServer,
+        device: &tokio::net::UdpSocket,
+        msg: rendezvous_message::Union,
+    ) -> (&'static str, SocketAddr) {
+        let mut msg_in = RendezvousMessage::new();
+        msg_in.union = Some(msg);
+        let bytes = BytesMut::from(&msg_in.write_to_bytes().unwrap()[..]);
+        let mut socket = FramedSocket::new("127.0.0.1:0").await.unwrap();
+        let addr = device.local_addr().unwrap();
+        rs.handle_udp(&bytes, addr, &mut socket, "").await.unwrap();
+        let mut buf = [0; 64];
+        let n = tokio::time::timeout(Duration::from_secs(1), device.recv(&mut buf));
+        let n = n.await.unwrap().unwrap();
+        let msg_out = RendezvousMessage::parse_from_bytes(&buf[..n]).unwrap();
+        let said = match msg_out.union {
+            Some(rendezvous_message::Union::RegisterPeerResponse(r)) if r.request_pk => "key?",
+            Some(rendezvous_message::Union::RegisterPeerResponse(_)) => "online",
+            Some(rendezvous_message::Union::RegisterPkResponse(r)) => match r.result.enum_value() {
+                Ok(register_pk_response::Result::OK) => "registered",
+                Ok(register_pk_response::Result::UUID_MISMATCH) => "another ID",
+                Ok(register_pk_response::Result::TOO_FREQUENT) => "too frequent",
+                _ => "other",
+            },
+            _ => "other",
+        };
+        let peer = rs.pm.get_in_memory("device1").await.unwrap();
+        let addr = peer.read().await.socket_addr;
+        (said, addr)
+    }
+
+    #[hbb_common::tokio::test]
+    async fn a_peer_registers_its_key_again_at_a_new_address() {
+        let dir = tempfile::tempdir().unwrap();
+        // The spelling that is looked up first.
+        std::env::set_var("DB-URL", dir.path().join("db.sqlite3"));
+        let mut rs = RendezvousServer {
+            tcp_punch: Default::default(),
+            pm: PeerMap::new().await.unwrap(),
+            tx: mpsc::unbounded_channel().0,
+            relay_servers: Default::default(),
+            relay_servers0: Default::default(),
+            rendezvous_servers: Default::default(),
+            inner: Arc::new(Inner {
+                serial: 0,
+                version: String::new(),
+                software_url: String::new(),
+                mask: None,
+                local_ip: String::new(),
+                sk: None,
+            }),
+        };
+        let heartbeat = || {
+            rendezvous_message::Union::RegisterPeer(RegisterPeer {
+                id: "device1".to_owned(),
+                ..Default::default()
+            })
+        };
+        let key = |uuid: &'static [u8], pk: &'static [u8]| {
+            rendezvous_message::Union::RegisterPk(RegisterPk {
+                id: "device1".to_owned(),
+                uuid: Bytes::from_static(uuid),
+                pk: Bytes::from_static(pk),
+                ..Default::default()
+            })
+        };
+        let old = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let new = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (at_old, at_new) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+        for (device, msg, said, addr) in [
+            (&old, key(b"uuid", b"key"), "registered", at_old),
+            (&old, heartbeat(), "online", at_old),
+            (&new, heartbeat(), "key?", at_old),
+            (&new, key(b"other", b"key"), "another ID", at_old),
+            (&new, key(b"uuid", b"other"), "another ID", at_old),
+        ] {
+            assert_eq!(answer(&mut rs, device, msg).await, (said, addr));
+        }
+        // More than one address may register in a minute.
+        for _ in 0..31 {
+            answer(&mut rs, &new, key(b"other", b"key")).await;
+        }
+        for (device, msg, said, addr) in [
+            (&new, key(b"other", b"key"), "too frequent", at_old),
+            (&new, key(b"uuid", b"key"), "registered", at_new),
+            (&new, heartbeat(), "online", at_new),
+        ] {
+            assert_eq!(answer(&mut rs, device, msg).await, (said, addr));
+        }
     }
 
     #[test]
