@@ -1599,6 +1599,7 @@ mod tests {
             Some(rendezvous_message::Union::RegisterPkResponse(r)) => match r.result.enum_value() {
                 Ok(register_pk_response::Result::OK) => "registered",
                 Ok(register_pk_response::Result::UUID_MISMATCH) => "another ID",
+                Ok(register_pk_response::Result::TOO_FREQUENT) => "too frequent",
                 _ => "other",
             },
             _ => "other",
@@ -1652,6 +1653,15 @@ mod tests {
             (&new, heartbeat(), "key?", at_old),
             (&new, key(b"other", b"key"), "another ID", at_old),
             (&new, key(b"uuid", b"other"), "another ID", at_old),
+        ] {
+            assert_eq!(answer(&mut rs, device, msg).await, (said, addr));
+        }
+        // More than one address may register in a minute.
+        for _ in 0..31 {
+            answer(&mut rs, &new, key(b"other", b"key")).await;
+        }
+        for (device, msg, said, addr) in [
+            (&new, key(b"other", b"key"), "too frequent", at_old),
             (&new, key(b"uuid", b"key"), "registered", at_new),
             (&new, heartbeat(), "online", at_new),
         ] {
